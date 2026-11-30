@@ -4,7 +4,7 @@
 #include <string>
 #include <unordered_map>
 
-static const char* last_partition_name = nullptr;
+static std::string last_partition_name = "default";
 static std::unordered_map<std::string, std::unordered_map<std::string, std::string>> fake_store;
 
 template <class T>
@@ -41,7 +41,8 @@ static esp_err_t get_str(nvs_handle_t, const char* key, char* out_value, size_t*
   return ESP_OK;
 }
 
-EspResult<NvsStore> NvsStore::open(Key, nvs_open_mode_t) {
+EspResult<NvsStore> NvsStore::open(Key ns, nvs_open_mode_t) {
+  last_partition_name = ns ? ns : "default";
   return EspResult<NvsStore>::ok(NvsStore(1));
 }
 
@@ -53,9 +54,9 @@ EspResult<void> NvsStore::set_i32(Key key, int32_t value) {
 }
 
 EspResult<int32_t> NvsStore::get_i32(Key key) const {
-  int32_t value;
-  return get_num(key, &value) ? EspResult<int32_t>::ok(value)
-                              : EspResult<int32_t>::fail(ESP_ERR_NVS_NOT_FOUND);
+  int32_t value = 0;
+  esp_err_t err = get_num(key, &value);
+  return err == ESP_OK ? EspResult<int32_t>::ok(value) : EspResult<int32_t>::fail(err);
 }
 
 EspResult<void> NvsStore::set_u32(Key key, uint32_t value) {
@@ -63,9 +64,9 @@ EspResult<void> NvsStore::set_u32(Key key, uint32_t value) {
 }
 
 EspResult<uint32_t> NvsStore::get_u32(Key key) const {
-  uint32_t value;
-  return get_num(key, &value) ? EspResult<uint32_t>::ok(value)
-                              : EspResult<uint32_t>::fail(ESP_ERR_NVS_NOT_FOUND);
+  uint32_t value = 0;
+  esp_err_t err = get_num(key, &value);
+  return err == ESP_OK ? EspResult<uint32_t>::ok(value) : EspResult<uint32_t>::fail(err);
 }
 
 EspResult<void> NvsStore::set_string(Key key, const char* value) {
