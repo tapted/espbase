@@ -103,9 +103,17 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
     };
     gpio_config(&io_conf);
 
-    gpio_install_isr_service(0);
     void* args = std::bit_cast<void*>(config.pin_boot);
-    gpio_isr_handler_add(config.pin_boot, boot_button_isr, args);
+    esp_err_t err = gpio_isr_handler_add(config.pin_boot, boot_button_isr, args);
+    if (err == ESP_ERR_INVALID_STATE) {
+      err = gpio_install_isr_service(0);
+      if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+        err = gpio_isr_handler_add(config.pin_boot, boot_button_isr, args);
+      }
+    }
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to add ISR handler for boot button GPIO: %s", esp_err_to_name(err));
+    }
   }
 
   esp_timer_create_args_t timer_args = {
