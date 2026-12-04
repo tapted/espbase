@@ -177,6 +177,7 @@ struct StreamBufferDef_t {
   std::condition_variable cv_read;
   std::deque<uint8_t> stream_data;
   std::deque<std::vector<uint8_t>> message_data;
+  size_t queued_message_bytes = 0;
   size_t max_size = 0;
 };
 
@@ -194,6 +195,7 @@ BaseType_t xStreamBufferReset(StreamBufferHandle_t xStreamBuffer) {
   std::lock_guard<std::mutex> lock(xStreamBuffer->mtx);
   xStreamBuffer->stream_data.clear();
   xStreamBuffer->message_data.clear();
+  xStreamBuffer->queued_message_bytes = 0;
   return pdTRUE;
 }
 
@@ -244,19 +246,27 @@ void vMessageBufferDelete(MessageBufferHandle_t xMessageBuffer) {
   delete xMessageBuffer;
 }
 
-BaseType_t xMessageBufferIsFull(MessageBufferHandle_t /*xMessageBuffer*/) {
-  return pdFALSE;
+BaseType_t xMessageBufferIsFull(MessageBufferHandle_t xMessageBuffer) {
+  std::lock_guard<std::mutex> lock(xMessageBuffer->mtx);
+  return xMessageBuffer->queued_message_bytes >= xMessageBuffer->max_size ? pdTRUE : pdFALSE;
 }
 
 size_t xMessageBufferSpacesAvailable(MessageBufferHandle_t xMessageBuffer) {
-  return xMessageBuffer->max_size;
+  std::lock_guard<std::mutex> lock(xMessageBuffer->mtx);
+  return xMessageBuffer->queued_message_bytes >= xMessageBuffer->max_size
+             ? 0
+             : (xMessageBuffer->max_size - xMessageBuffer->queued_message_bytes);
 }
 
 size_t xMessageBufferSend(MessageBufferHandle_t xMessageBuffer, const void* pvTxData,
                           size_t xDataLengthBytes, TickType_t /*xTicksToWait*/) {
   std::lock_guard<std::mutex> lock(xMessageBuffer->mtx);
+  if (xMessageBuffer->queued_message_bytes + xDataLengthBytes > xMessageBuffer->max_size) {
+    return 0;
+  }
   const uint8_t* ptr = static_cast<const uint8_t*>(pvTxData);
   xMessageBuffer->message_data.emplace_back(ptr, ptr + xDataLengthBytes);
+  xMessageBuffer->queued_message_bytes += xDataLengthBytes;
   xMessageBuffer->cv_read.notify_one();
   return xDataLengthBytes;
 }
@@ -277,6 +287,10 @@ size_t xMessageBufferReceive(MessageBufferHandle_t xMessageBuffer, void* pvRxDat
 
   auto packet = std::move(xMessageBuffer->message_data.front());
   xMessageBuffer->message_data.pop_front();
+  xMessageBuffer->queued_message_bytes =
+      (xMessageBuffer->queued_message_bytes >= packet.size())
+          ? (xMessageBuffer->queued_message_bytes - packet.size())
+          : 0;
 
   size_t bytes_to_copy = std::min(xBufferLengthBytes, packet.size());
   std::memcpy(pvRxData, packet.data(), bytes_to_copy);
