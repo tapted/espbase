@@ -8,6 +8,7 @@ set(ESPBASE_SRCS
     "src/espbase/esp_task.cpp"
     "src/espbase/gpio.cpp"
     "src/espbase/mac_address.cpp"
+    "src/espbase/main_loop.cpp"
     "src/espbase/main_loop_task.cpp"
     "src/espbase/nvs_store.cpp"
     "src/espbase/pm_lock.cpp"

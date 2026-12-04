@@ -75,6 +75,11 @@ class MainLoop {
     return push_func(trampoline<MemFn>(), safe_instance);
   }
 
+  template <auto MemFn, typename T>
+  bool push_from_isr(T* instance) {
+    return push<MemFn>(instance);
+  }
+
   bool push_func(void (*execute)(void*), void* arg = nullptr) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -88,6 +93,10 @@ class MainLoop {
     return true;
   }
 
+  bool push_func_from_isr(void (*execute)(void*), void* arg = nullptr) {
+    return push_func(execute, arg);
+  }
+
   template <auto MemFn, typename T>
   bool post_delayed(uint32_t delay_ms, T* instance) {
     using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
@@ -99,6 +108,11 @@ class MainLoop {
     return post_delayed_func(delay_ms, trampoline<MemFn>(), safe_instance);
   }
 
+  template <auto MemFn, typename T>
+  bool post_delayed_from_isr(uint32_t delay_ms, T* instance) {
+    return post_delayed<MemFn>(delay_ms, instance);
+  }
+
   bool post_delayed_func(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr) {
     if (delay_ms == 0) return push_func(execute, arg);
     std::thread([this, delay_ms, execute, arg]() {
@@ -106,6 +120,10 @@ class MainLoop {
       push_func(execute, arg);
     }).detach();
     return true;
+  }
+
+  bool post_delayed_func_from_isr(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr) {
+    return post_delayed_func(delay_ms, execute, arg);
   }
 
   void run_forever() {

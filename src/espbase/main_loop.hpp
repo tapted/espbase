@@ -1,7 +1,8 @@
 #pragma once
 
 #include <cstddef>
-#include <esp_log.h>
+#include <cstdint>
+#include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -15,41 +16,24 @@ struct AppCommand {
   void (*execute)(void*);
 };
 
-template <size_t QueueSize = 128, size_t MaxDelayedTasks = 16>
-class MainLoop {
- private:
+// Non-template base so IRAM_ATTR ISR paths and flash-only task paths are compiled once in
+// main_loop.cpp (avoiding Xtensa literal-pool issues on template COMDAT sections and keeping
+// task-context logging out of IRAM).
+class MainLoopBase {
+ protected:
   struct DelayedTask {
     AppCommand cmd;
-    MainLoop* loop;
+    MainLoopBase* loop;
     StaticTimer_t timer_state;
     TimerHandle_t timer_handle = nullptr;
     bool in_use = false;
   };
 
-  DelayedTask delayed_tasks_[MaxDelayedTasks];
-  portMUX_TYPE delay_mux_ = portMUX_INITIALIZER_UNLOCKED;
-
-  static void timer_callback(TimerHandle_t xTimer) {
-    DelayedTask* task = static_cast<DelayedTask*>(pvTimerGetTimerID(xTimer));
-    task->loop->push_func(task->cmd.execute, task->cmd.arg);
-
-    portENTER_CRITICAL(&task->loop->delay_mux_);
-    task->in_use = false;  // Free the slot.
-    portEXIT_CRITICAL(&task->loop->delay_mux_);
-  }
+  void init(QueueHandle_t queue, DelayedTask* delayed_tasks, size_t max_delayed_tasks);
 
  public:
-  MainLoop() : queue_(xQueueCreateStatic(QueueSize, sizeof(AppCommand), storage_, &state_)) {
-    for (auto& dt : delayed_tasks_) {
-      dt.loop = this;
-      // Period is 1 tick initially; it will be overwritten when dispatched
-      dt.timer_handle =
-          xTimerCreateStatic("delay", 1, pdFALSE, &dt, timer_callback, &dt.timer_state);
-    }
-  }
-
   template <auto MemFn, typename T>
-  bool push(T* instance) {
+  [[gnu::always_inline]] bool push(T* instance) {
     using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
 
     // Compile-time guard: Ensure T* can legally be treated as ExpectedClass*
@@ -64,26 +48,22 @@ class MainLoop {
     return push_func(trampoline<MemFn>(), safe_instance);
   }
 
-  bool push_func(void (*execute)(void*), void* arg = nullptr) {
-    AppCommand cmd{.arg = arg, .execute = execute};
-    bool pushed = false;
+  template <auto MemFn, typename T>
+  [[gnu::always_inline]] bool push_from_isr(T* instance) {
+    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
+    static_assert(
+        std::is_convertible_v<T*, ExpectedClass*>,
+        "Type mismatch: The instance pointer is not compatible with this member function.");
 
-    if (xPortInIsrContext()) {
-      // Safe to call from true hardware interrupts
-      BaseType_t high_task_woken = pdFALSE;
-      BaseType_t res = xQueueSendFromISR(queue_, &cmd, &high_task_woken);
-      if (high_task_woken) portYIELD_FROM_ISR();
-      pushed = res == pdTRUE;
-    } else {
-      // Standard FreeRTOS task context (including the default esp_timer task)
-      pushed = xQueueSend(queue_, &cmd, 0) == pdTRUE;
-    }
-    if (!pushed) ESP_LOGE("MainLoop", "Failed to push command to queue. Queue may be full.");
-    return pushed;
+    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
+    return push_func_from_isr(trampoline<MemFn>(), safe_instance);
   }
 
+  bool push_func(void (*execute)(void*), void* arg = nullptr);
+  bool push_func_from_isr(void (*execute)(void*), void* arg = nullptr);
+
   template <auto MemFn, typename T>
-  bool post_delayed(uint32_t delay_ms, T* instance) {
+  [[gnu::always_inline]] bool post_delayed(uint32_t delay_ms, T* instance) {
     using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
     static_assert(
         std::is_convertible_v<T*, ExpectedClass*>,
@@ -93,89 +73,51 @@ class MainLoop {
     return post_delayed_func(delay_ms, trampoline<MemFn>(), safe_instance);
   }
 
-  bool post_delayed_func(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr) {
-    if (delay_ms == 0) return push_func(execute, arg);
+  template <auto MemFn, typename T>
+  [[gnu::always_inline]] bool post_delayed_from_isr(uint32_t delay_ms, T* instance) {
+    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
+    static_assert(
+        std::is_convertible_v<T*, ExpectedClass*>,
+        "Type mismatch: The instance pointer is not compatible with this member function.");
 
-    TickType_t ticks = pdMS_TO_TICKS(delay_ms);
-    if (ticks == 0) ticks = 1;
-
-    DelayedTask* free_slot = nullptr;
-
-    // Find an available timer slot securely
-    if (xPortInIsrContext()) {
-      portENTER_CRITICAL_ISR(&delay_mux_);
-      for (auto& dt : delayed_tasks_) {
-        if (!dt.in_use) {
-          dt.in_use = true;
-          free_slot = &dt;
-          break;
-        }
-      }
-      portEXIT_CRITICAL_ISR(&delay_mux_);
-    } else {
-      portENTER_CRITICAL(&delay_mux_);
-      for (auto& dt : delayed_tasks_) {
-        if (!dt.in_use) {
-          dt.in_use = true;
-          free_slot = &dt;
-          break;
-        }
-      }
-      portEXIT_CRITICAL(&delay_mux_);
-    }
-
-    if (!free_slot) {
-      ESP_LOGE("MainLoop", "Delayed task pool is full! Increase MaxDelayedTasks.");
-      return false;
-    }
-
-    free_slot->cmd = {arg, execute};
-    BaseType_t success;
-    if (xPortInIsrContext()) {
-      BaseType_t high_task_woken = pdFALSE;
-      success = xTimerChangePeriodFromISR(free_slot->timer_handle, ticks, &high_task_woken);
-      if (high_task_woken) portYIELD_FROM_ISR();
-    } else {
-      success = xTimerChangePeriod(free_slot->timer_handle, ticks, 0);
-    }
-
-    if (success != pdPASS) {
-      ESP_LOGE("MainLoop", "Failed to dispatch FreeRTOS timer.");
-      // Rollback the slot if the OS failed to start the timer
-      if (xPortInIsrContext()) {
-        portENTER_CRITICAL_ISR(&delay_mux_);
-        free_slot->in_use = false;
-        portEXIT_CRITICAL_ISR(&delay_mux_);
-      } else {
-        portENTER_CRITICAL(&delay_mux_);
-        free_slot->in_use = false;
-        portEXIT_CRITICAL(&delay_mux_);
-      }
-      return false;
-    }
-
-    return true;
+    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
+    return post_delayed_func_from_isr(delay_ms, trampoline<MemFn>(), safe_instance);
   }
 
-  void run_forever() {
-    AppCommand cmd;
-    while (true) {
-      if (xQueueReceive(queue_, &cmd, portMAX_DELAY)) {
-        is_in_main_loop_ = true;
-        cmd.execute(cmd.arg);
-        is_in_main_loop_ = false;
-      }
-    }
-  }
+  bool post_delayed_func(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr);
+  bool post_delayed_func_from_isr(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr);
 
-  bool is_executing_this_task() { return is_in_main_loop_; }
+  void run_forever();
+  bool is_executing_this_task() const { return is_in_main_loop_; }
+
+ private:
+  static void timer_callback(TimerHandle_t xTimer);
+
+  DelayedTask* claim_slot_unlocked();
+  [[gnu::noinline]] bool push_func_from_task(void (*execute)(void*), void* arg);
+  [[gnu::noinline]] bool post_delayed_func_from_task(uint32_t delay_ms, void (*execute)(void*),
+                                                     void* arg);
+
+  QueueHandle_t queue_ = nullptr;
+  DelayedTask* delayed_tasks_ = nullptr;
+  size_t max_delayed_tasks_ = 0;
+  portMUX_TYPE delay_mux_ = portMUX_INITIALIZER_UNLOCKED;
+
+  inline static thread_local bool is_in_main_loop_;
+};
+
+template <size_t QueueSize = 128, size_t MaxDelayedTasks = 16>
+class MainLoop : public MainLoopBase {
+ public:
+  MainLoop() {
+    init(xQueueCreateStatic(QueueSize, sizeof(AppCommand), storage_, &state_), delayed_tasks_,
+         MaxDelayedTasks);
+  }
 
  private:
   StaticQueue_t state_;
   uint8_t storage_[QueueSize * sizeof(AppCommand)];
-
-  QueueHandle_t queue_ = nullptr;
-  inline static thread_local bool is_in_main_loop_;
+  DelayedTask delayed_tasks_[MaxDelayedTasks];
 };
 
 inline MainLoop main_loop;
