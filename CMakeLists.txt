@@ -6,6 +6,7 @@ set(ESPBASE_SRCS
     "src/espbase/boot/ota_rollback_watchdog.cpp"
     "src/espbase/circular_history_buffer.cpp"
     "src/espbase/esp_task.cpp"
+    "src/espbase/gpio.cpp"
     "src/espbase/mac_address.cpp"
     "src/espbase/main_loop_task.cpp"
     "src/espbase/nvs_store.cpp"

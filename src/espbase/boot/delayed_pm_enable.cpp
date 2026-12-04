@@ -1,7 +1,5 @@
 #include "espbase/boot/delayed_pm_enable.hpp"
 
-#include <bit>
-#include <driver/gpio.h>
 #include <esp_log.h>
 #include <esp_pm.h>
 #include <esp_sleep.h>
@@ -9,6 +7,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/timers.h>
 
+#include "espbase/gpio.hpp"
 #include "sdkconfig.h"
 
 static constexpr char TAG[] = "PM_BOOT";
@@ -33,11 +32,10 @@ static void apply_pm_override(void* /*arg1*/, uint32_t /*arg2*/) {
   ESP_LOGW(TAG, "Boot button pressed. Tickless Idle disabled until next reboot.");
 }
 
-static void IRAM_ATTR boot_button_isr(void* arg) {
-  gpio_num_t pin_boot = std::bit_cast<gpio_num_t>(arg);
+static void IRAM_ATTR boot_button_isr(GpioPin pin_boot) {
   PmState was_active = s_state;
   s_state = PmState::PM_OVERRIDDEN;
-  gpio_set_intr_type(pin_boot, GPIO_INTR_DISABLE);  // Never fire again.
+  pin_boot.set_intr_type(GPIO_INTR_DISABLE);  // Never fire again.
   if (was_active == PmState::PM_ACTIVE_ALLOW_OVERRIDE) {
     BaseType_t high_task_wakeup = pdFALSE;
     xTimerPendFunctionCallFromISR(apply_pm_override, nullptr, 0, &high_task_wakeup);
@@ -94,26 +92,10 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
     if (config.allow_override_after_boot_window) {
       s_state = PmState::BOOT_WINDOW_ALLOW_OVERRIDE;
     }
-    gpio_config_t io_conf = {
-        .pin_bit_mask = (1ULL << config.pin_boot),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_NEGEDGE,  // Trigger exactly when pressed
-    };
-    gpio_config(&io_conf);
-
-    void* args = std::bit_cast<void*>(config.pin_boot);
-    esp_err_t err = gpio_isr_handler_add(config.pin_boot, boot_button_isr, args);
-    if (err == ESP_ERR_INVALID_STATE) {
-      err = gpio_install_isr_service(0);
-      if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
-        err = gpio_isr_handler_add(config.pin_boot, boot_button_isr, args);
-      }
-    }
-    if (err != ESP_OK) {
-      ESP_LOGE(TAG, "Failed to add ISR handler for boot button GPIO: %s", esp_err_to_name(err));
-    }
+    GpioPin boot_pin{config.pin_boot};
+    GpioIsr::attach_detached<&boot_button_isr>(
+        boot_pin, {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, boot_pin)
+        .log_error(TAG, "Failed to attach boot button ISR");
   }
 
   esp_timer_create_args_t timer_args = {
