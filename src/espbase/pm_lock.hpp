@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <utility>
 
 typedef struct esp_pm_lock* esp_pm_lock_handle_t;
@@ -7,7 +8,7 @@ typedef struct esp_pm_lock* esp_pm_lock_handle_t;
 // RAII wrapper for ESP-IDF power management locks. Automatically releases the lock on destruction.
 class PmLock {
  public:
-  enum LockType { CpuFreqMax, ApbFreqMax, NoLightSleep };
+  enum LockType : uint8_t { CpuFreqMax, ApbFreqMax, NoLightSleep };
 
   // Construct a PmLock with the specified type. The lock is not enabled until enable() is called.
   explicit constexpr PmLock(LockType lock_type) : lock_type_(lock_type) {}

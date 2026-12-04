@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cassert>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <optional>
@@ -80,10 +81,22 @@ class [[nodiscard]] EspResult : public EspResultBase {
   constexpr EspResult() : EspResultBase(ESP_ERR_NOT_FINISHED) {}
   constexpr EspResult(EspError e);
 
-  T& operator*() { return *value_; }
-  T* operator->() { return &(*value_); }
-  const T& operator*() const { return *value_; }
-  const T* operator->() const { return &(*value_); }
+  T& operator*() {
+    assert(value_.has_value());
+    return *value_;
+  }
+  T* operator->() {
+    assert(value_.has_value());
+    return &(*value_);
+  }
+  const T& operator*() const {
+    assert(value_.has_value());
+    return *value_;
+  }
+  const T* operator->() const {
+    assert(value_.has_value());
+    return &(*value_);
+  }
 
   // Allow explicit stripping of the value for easy returns of results that don't need the value.
   EspResult<void> strip() const;
