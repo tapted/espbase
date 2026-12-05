@@ -1,5 +1,24 @@
 #include "espbase/gpio.hpp"
 
+#include <atomic>
+
+namespace {
+
+std::atomic<bool> s_isr_service_installed{false};
+
+esp_err_t ensure_isr_service_installed(int isr_flags) {
+  if (s_isr_service_installed.load(std::memory_order_acquire)) return ESP_OK;
+
+  esp_err_t err = gpio_install_isr_service(isr_flags);
+  if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
+    s_isr_service_installed.store(true, std::memory_order_release);
+    return ESP_OK;
+  }
+  return err;
+}
+
+}  // namespace
+
 EspResult<> GpioPin::configure(GpioConfig config) const {
   gpio_config_t io_conf = {
       .pin_bit_mask = (1ULL << pin_),
@@ -33,16 +52,8 @@ EspResult<> GpioIsr::attach_existing_raw(gpio_int_type_t intr, gpio_isr_t handle
   if (!handler) return ESP_ERR_INVALID_ARG;
   detach();
 
-  // Try adding the handler first; only install the global ISR service if it isn't installed yet
-  // (avoids ESP-IDF error log spam when another component already installed it).
-  esp_err_t err = gpio_isr_handler_add(pin_.num(), handler, arg);
-  if (err == ESP_ERR_INVALID_STATE) {
-    err = gpio_install_isr_service(isr_flags);
-    if (err == ESP_OK || err == ESP_ERR_INVALID_STATE) {
-      err = gpio_isr_handler_add(pin_.num(), handler, arg);
-    }
-  }
-  if (err != ESP_OK) return err;
+  if (EspError err = ensure_isr_service_installed(isr_flags)) return err;
+  if (EspError err = gpio_isr_handler_add(pin_.num(), handler, arg)) return err;
 
   attached_ = true;
 
