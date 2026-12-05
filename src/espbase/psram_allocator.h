@@ -10,6 +10,7 @@ using PSRAMAllocator = std::allocator<T>;
 #include <cstddef>
 #include <esp_err.h>
 #include <esp_heap_caps.h>
+#include <limits>
 
 template <typename T>
 struct PSRAMAllocator {
@@ -20,7 +21,7 @@ struct PSRAMAllocator {
   constexpr PSRAMAllocator(const PSRAMAllocator<U>&) noexcept {}
 
   T* allocate(std::size_t n) {
-    if (n > std::size_t(-1) / sizeof(T)) {
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
       ESP_ERROR_CHECK(ESP_ERR_INVALID_SIZE);  // Panic: Invalid size
     }
 
@@ -39,11 +40,7 @@ struct PSRAMAllocator {
 
 // Required boilerplate so the STL knows all instances of this allocator are interchangeable
 template <class T, class U>
-bool operator==(const PSRAMAllocator<T>&, const PSRAMAllocator<U>&) {
+constexpr bool operator==(const PSRAMAllocator<T>&, const PSRAMAllocator<U>&) noexcept {
   return true;
-}
-template <class T, class U>
-bool operator!=(const PSRAMAllocator<T>&, const PSRAMAllocator<U>&) {
-  return false;
 }
 #endif  // defined(__x86_64__)

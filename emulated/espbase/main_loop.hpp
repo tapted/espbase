@@ -65,17 +65,13 @@ class MainLoop {
   }
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   bool push(T* instance) {
-    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
-    static_assert(
-        std::is_convertible_v<T*, ExpectedClass*>,
-        "Type mismatch: The instance pointer is not compatible with this member function.");
-
-    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
-    return push_func(trampoline<MemFn>(), safe_instance);
+    return push_func(trampoline<MemFn>(), detail::erase_member_ptr<MemFn>(instance));
   }
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   bool push_from_isr(T* instance) {
     return push<MemFn>(instance);
   }
@@ -84,7 +80,7 @@ class MainLoop {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       if (queue_.size() >= QueueSize) {
-        std::cerr << "[Emulated] MainLoop queue full!" << std::endl;
+        std::cerr << "[Emulated] MainLoop queue full!\n";
         return false;
       }
       queue_.push(AppCommand{.arg = arg, .execute = execute});
@@ -98,17 +94,14 @@ class MainLoop {
   }
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   bool post_delayed(uint32_t delay_ms, T* instance) {
-    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
-    static_assert(
-        std::is_convertible_v<T*, ExpectedClass*>,
-        "Type mismatch: The instance pointer is not compatible with this member function.");
-
-    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
-    return post_delayed_func(delay_ms, trampoline<MemFn>(), safe_instance);
+    return post_delayed_func(delay_ms, trampoline<MemFn>(),
+                             detail::erase_member_ptr<MemFn>(instance));
   }
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   bool post_delayed_from_isr(uint32_t delay_ms, T* instance) {
     return post_delayed<MemFn>(delay_ms, instance);
   }

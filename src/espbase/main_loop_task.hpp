@@ -23,6 +23,8 @@ class MainLoopTaskBase {
 
   MainLoopTaskBase(const MainLoopTaskBase&) = delete;
   MainLoopTaskBase& operator=(const MainLoopTaskBase&) = delete;
+  MainLoopTaskBase(MainLoopTaskBase&&) = delete;
+  MainLoopTaskBase& operator=(MainLoopTaskBase&&) = delete;
 
   void reset(uint32_t timeout_ms = 2000);
 
@@ -36,7 +38,7 @@ class MainLoopTaskBase {
   void notify(bool clear_stop = true);
 
   bool running() const { return running_.load(std::memory_order_relaxed); }
-  bool is_stop_requested() const volatile { return stop_requested_; }
+  bool is_stop_requested() const { return stop_requested_.load(std::memory_order_acquire); }
 
  protected:
   EspResult<void> start_internal(const MainLoopTaskConfig& config);
@@ -47,8 +49,8 @@ class MainLoopTaskBase {
 
  private:
   std::atomic<bool> running_{false};
-  volatile bool stop_requested_ = false;
-  volatile bool terminate_requested_ = false;
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> terminate_requested_{false};
 
   // Tracks if the logical sequence is still iterating.
   // 0 = INACTIVE. >0 = ACTIVE (Version Number).

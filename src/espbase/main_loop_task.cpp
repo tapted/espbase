@@ -5,7 +5,7 @@
 #include "espbase/main_loop.hpp"
 
 void MainLoopTaskBase::politely_request_stop() {
-  stop_requested_ = true;
+  stop_requested_.store(true, std::memory_order_release);
   // Only intercept the timer and push a step if the sequence is actually still running
   // Check version > 0 instead of sequence_active_
   if (sequence_version_.load(std::memory_order_acquire) > 0 &&
@@ -17,10 +17,13 @@ void MainLoopTaskBase::politely_request_stop() {
 }
 
 void MainLoopTaskBase::notify(bool clear_stop) {
-  if (!running_.load(std::memory_order_acquire) || terminate_requested_) return;
+  if (!running_.load(std::memory_order_acquire) ||
+      terminate_requested_.load(std::memory_order_acquire)) {
+    return;
+  }
 
   if (clear_stop) {
-    stop_requested_ = false;
+    stop_requested_.store(false, std::memory_order_release);
   }
 
   // Atomically bump the sequence version to reactivate and invalidate any active teardowns
@@ -48,7 +51,7 @@ void MainLoopTaskBase::reset(uint32_t timeout_ms) {
     return;
   }
 
-  terminate_requested_ = true;
+  terminate_requested_.store(true, std::memory_order_release);
 
   // 1. Kill the timer to prevent new steps from entering the queue
   if (timer_handle_) {
@@ -77,8 +80,8 @@ EspResult<void> MainLoopTaskBase::start_internal(const MainLoopTaskConfig& confi
     return ESP_ERR_INVALID_STATE;  // Already running
   }
 
-  stop_requested_ = false;
-  terminate_requested_ = false;
+  stop_requested_.store(false, std::memory_order_release);
+  terminate_requested_.store(false, std::memory_order_release);
   sequence_version_.store(1, std::memory_order_release);
   inflight_count_.store(0, std::memory_order_release);
 
@@ -123,7 +126,7 @@ void MainLoopTaskBase::app_loop_step() {
   // Sample the current version. If 0, the sequence is inactive.
   uint32_t current_version = sequence_version_.load(std::memory_order_acquire);
 
-  if (terminate_requested_ || current_version == 0) {
+  if (terminate_requested_.load(std::memory_order_acquire) || current_version == 0) {
     goto exit_decrement;
   }
 
@@ -132,7 +135,7 @@ void MainLoopTaskBase::app_loop_step() {
     ScopedPmLock sleep_guard(pm_sleep_lock_);
     ScopedPmLock apb_guard(pm_apb_lock_);
 
-    if (stop_requested_) {
+    if (stop_requested_.load(std::memory_order_acquire)) {
       on_stop();
       // Try to deactivate, but ONLY if notify() hasn't bumped the version while we were running
       sequence_version_.compare_exchange_strong(current_version, 0, std::memory_order_release);
@@ -140,7 +143,7 @@ void MainLoopTaskBase::app_loop_step() {
       std::optional<uint32_t> delay_ms = on_step();
 
       if (delay_ms.has_value()) {
-        if (!terminate_requested_ && timer_handle_) {
+        if (!terminate_requested_.load(std::memory_order_acquire) && timer_handle_) {
           // Always stop before starting to handle rapid-fire notify steps
           esp_timer_stop(timer_handle_);
           esp_timer_start_once(timer_handle_, *delay_ms * 1000ULL);
@@ -156,7 +159,7 @@ void MainLoopTaskBase::app_loop_step() {
 exit_decrement:
   // UAF Guard: Decrement and wake the destructor if it is waiting
   if (inflight_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    if (terminate_requested_ && join_sem_) {
+    if (terminate_requested_.load(std::memory_order_acquire) && join_sem_) {
       xSemaphoreGive(join_sem_);
     }
   }

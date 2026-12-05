@@ -22,7 +22,7 @@ class YieldingTask : public EspTaskBase {
   constexpr YieldingTask() = default;
 
   // Note: base class destructor will call reset() a second time, but only call _it's_ definition.
-  ~YieldingTask() { reset(); }
+  ~YieldingTask() override { reset(); }
 
   EspResult<> start(const TaskConfig& config, TaskData* data, StepFunction step_func,
                     StopFunction stop_func = nullptr) {
@@ -59,7 +59,7 @@ class YieldingTask : public EspTaskBase {
     bool is_active = false;
 
     // The thread runs until the object's destructor flags termination
-    while (!instance->terminate_requested_) {
+    while (!instance->terminate_requested_.load(std::memory_order_acquire)) {
       // 1. Wakeup: Transition from Idle to Active
       if (!is_active) {
         instance->acquire_pm_locks();

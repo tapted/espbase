@@ -1,17 +1,19 @@
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cassert>
 #include <concepts>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <driver/gpio.h>
 #include <esp_attr.h>
-#include <new>
 #include <type_traits>
 #include <utility>
 
 #include "espbase/esp_result.hpp"
+#include "espbase/trampoline.hpp"
 
 struct GpioConfig {
   gpio_mode_t mode = GPIO_MODE_INPUT;
@@ -19,15 +21,17 @@ struct GpioConfig {
   gpio_int_type_t intr = GPIO_INTR_DISABLE;
 };
 
-// Lightweight value handle for a valid ESP-IDF GPIO pin (4 bytes, trivially copyable).
-// Use std::optional<GpioPin> when a pin may be unconnected (GPIO_NUM_NC).
+// Lightweight immutable value handle for a valid ESP-IDF GPIO pin (4 bytes, copy-constructible,
+// non-assignable). Use std::optional<GpioPin> when a pin may be unconnected (GPIO_NUM_NC).
 class GpioPin {
  public:
   explicit constexpr GpioPin(gpio_num_t pin) : pin_(pin) {
     assert(pin >= 0 && pin < GPIO_NUM_MAX);
   }
+  constexpr GpioPin(const GpioPin&) = default;
+  GpioPin& operator=(const GpioPin&) = delete;
 
-  constexpr gpio_num_t num() const { return pin_; }
+  [[nodiscard]] constexpr gpio_num_t num() const noexcept { return pin_; }
   constexpr bool operator==(const GpioPin&) const = default;
 
   EspResult<> configure(GpioConfig config = {}) const;
@@ -57,14 +61,12 @@ template <typename T>
 struct gpio_isr_traits {
   static constexpr bool is_void_fn = false;
   static constexpr bool is_arg_fn = false;
-  static constexpr bool is_member_fn = false;
 };
 
 template <>
 struct gpio_isr_traits<void (*)()> {
   static constexpr bool is_void_fn = true;
   static constexpr bool is_arg_fn = false;
-  static constexpr bool is_member_fn = false;
 };
 
 template <>
@@ -74,44 +76,19 @@ template <typename Param>
 struct gpio_isr_traits<void (*)(Param)> {
   static constexpr bool is_void_fn = false;
   static constexpr bool is_arg_fn = true;
-  static constexpr bool is_member_fn = false;
   using param_type = Param;
 };
 
 template <typename Param>
 struct gpio_isr_traits<void (*)(Param) noexcept> : gpio_isr_traits<void (*)(Param)> {};
 
-template <typename C>
-struct gpio_isr_traits<void (C::*)()> {
-  static constexpr bool is_void_fn = false;
-  static constexpr bool is_arg_fn = false;
-  static constexpr bool is_member_fn = true;
-  using class_type = C;
-  using expected_ptr = C*;
-};
-
-template <typename C>
-struct gpio_isr_traits<void (C::*)() noexcept> : gpio_isr_traits<void (C::*)()> {};
-
-template <typename C>
-struct gpio_isr_traits<void (C::*)() const> {
-  static constexpr bool is_void_fn = false;
-  static constexpr bool is_arg_fn = false;
-  static constexpr bool is_member_fn = true;
-  using class_type = C;
-  using expected_ptr = const C*;
-};
-
-template <typename C>
-struct gpio_isr_traits<void (C::*)() const noexcept> : gpio_isr_traits<void (C::*)() const> {};
-
 template <typename Fn>
 concept GpioIsrVoidCallback = gpio_isr_traits<Fn>::is_void_fn;
 
 template <typename Fn, typename T>
 concept GpioIsrMemberCallback =
-    gpio_isr_traits<Fn>::is_member_fn &&
-    std::convertible_to<T*, typename gpio_isr_traits<Fn>::expected_ptr>;
+    MemberCallbackFor<Fn, T> &&
+    std::same_as<typename mem_fn_traits<Fn>::c_func_type, gpio_isr_t>;
 
 template <typename Param>
 concept GpioIsrPackableArg =
@@ -131,12 +108,6 @@ struct GpioIsrVoidTrampoline {
   static void IRAM_ATTR invoke(void*) { Fn(); }
 };
 
-template <auto MemFn>
-struct GpioIsrMemberTrampoline {
-  using ExpectedPtr = typename gpio_isr_traits<decltype(MemFn)>::expected_ptr;
-  static void IRAM_ATTR invoke(void* arg) { (static_cast<ExpectedPtr>(arg)->*MemFn)(); }
-};
-
 template <auto Fn>
 struct GpioIsrArgTrampoline {
   using Param = typename gpio_isr_traits<decltype(Fn)>::param_type;
@@ -147,9 +118,9 @@ struct GpioIsrArgTrampoline {
       Fn(std::bit_cast<Param>(arg));
     } else {
       auto raw = std::bit_cast<uintptr_t>(arg);
-      alignas(Param) unsigned char buf[sizeof(Param)];
-      std::memcpy(buf, &raw, sizeof(Param));
-      Fn(*std::launder(reinterpret_cast<const Param*>(buf)));
+      std::array<std::byte, sizeof(Param)> buf{};
+      std::memcpy(buf.data(), &raw, sizeof(Param));
+      Fn(std::bit_cast<Param>(buf));
     }
   }
 };
@@ -218,10 +189,7 @@ class GpioIsr {
   template <auto MemFn, typename T>
     requires detail::GpioIsrMemberCallback<decltype(MemFn), T>
   EspResult<> attach(Config config, T* instance) {
-    using ExpectedPtr = typename detail::gpio_isr_traits<decltype(MemFn)>::expected_ptr;
-    ExpectedPtr safe_instance = static_cast<ExpectedPtr>(instance);
-    return attach_raw(config, &detail::GpioIsrMemberTrampoline<MemFn>::invoke,
-                      const_cast<void*>(static_cast<const void*>(safe_instance)));
+    return attach_raw(config, iram_trampoline<MemFn>(), detail::erase_member_ptr<MemFn>(instance));
   }
 
   template <auto Callback, typename Arg>
@@ -249,11 +217,8 @@ class GpioIsr {
     requires detail::GpioIsrMemberCallback<decltype(MemFn), T>
   EspResult<> attach(gpio_int_type_t intr, T* instance, int isr_flags = 0,
                      bool start_enabled = true) {
-    using ExpectedPtr = typename detail::gpio_isr_traits<decltype(MemFn)>::expected_ptr;
-    ExpectedPtr safe_instance = static_cast<ExpectedPtr>(instance);
-    return attach_existing_raw(intr, &detail::GpioIsrMemberTrampoline<MemFn>::invoke,
-                               const_cast<void*>(static_cast<const void*>(safe_instance)),
-                               isr_flags, start_enabled);
+    return attach_existing_raw(intr, iram_trampoline<MemFn>(),
+                               detail::erase_member_ptr<MemFn>(instance), isr_flags, start_enabled);
   }
 
   template <auto Callback, typename Arg>

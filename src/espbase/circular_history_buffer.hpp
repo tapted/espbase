@@ -10,6 +10,11 @@ class CircularHistoryBuffer {
   constexpr CircularHistoryBuffer() = default;
   ~CircularHistoryBuffer();
 
+  CircularHistoryBuffer(const CircularHistoryBuffer&) = delete;
+  CircularHistoryBuffer& operator=(const CircularHistoryBuffer&) = delete;
+  CircularHistoryBuffer(CircularHistoryBuffer&&) = delete;
+  CircularHistoryBuffer& operator=(CircularHistoryBuffer&&) = delete;
+
   bool init(size_t size, uint32_t caps = MALLOC_CAP_SPIRAM);
 
   void register_listener(TaskHandle_t task);

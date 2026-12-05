@@ -20,8 +20,8 @@ class [[nodiscard]] EspResultBase {
   explicit constexpr EspResultBase(esp_err_t e) : err_(e) {}
 
  public:
-  explicit operator bool() const { return err_ == ESP_OK; }
-  esp_err_t error() const { return err_; }
+  constexpr explicit operator bool() const noexcept { return err_ == ESP_OK; }
+  constexpr esp_err_t error() const noexcept { return err_; }
   esp_err_t log_error(const char* tag, const char* msg) const {
     if (err_ != ESP_OK) {
       ESP_LOGE(tag, "%s: %s(0x%x)", msg, esp_err_to_name(err_), err_);
@@ -96,6 +96,15 @@ class [[nodiscard]] EspResult : public EspResultBase {
   const T* operator->() const {
     if (!value_) std::abort();
     return &(*value_);
+  }
+
+  template <typename U>
+  T value_or(U&& default_value) const& {
+    return value_.value_or(std::forward<U>(default_value));
+  }
+  template <typename U>
+  T value_or(U&& default_value) && {
+    return std::move(value_).value_or(std::forward<U>(default_value));
   }
 
   // Allow explicit stripping of the value for easy returns of results that don't need the value.

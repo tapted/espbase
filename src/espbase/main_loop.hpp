@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <esp_attr.h>
@@ -8,7 +9,6 @@
 #include <freertos/task.h>
 #include <freertos/timers.h>
 #include <span>
-#include <type_traits>
 
 #include "espbase/trampoline.hpp"
 
@@ -32,8 +32,8 @@ struct MainLoopDelayedTask {
 template <size_t QueueSize, size_t MaxDelayedTasks>
 struct MainLoopStorage {
   StaticQueue_t state;
-  uint8_t storage[QueueSize * sizeof(AppCommand)];
-  MainLoopDelayedTask delayed_tasks[MaxDelayedTasks];
+  std::array<uint8_t, QueueSize * sizeof(AppCommand)> storage;
+  std::array<MainLoopDelayedTask, MaxDelayedTasks> delayed_tasks;
 };
 
 }  // namespace detail
@@ -49,55 +49,32 @@ class MainLoopBase {
 
  public:
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   [[gnu::always_inline]] bool push(T* instance) {
-    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
-
-    // Compile-time guard: Ensure T* can legally be treated as ExpectedClass*
-    static_assert(
-        std::is_convertible_v<T*, ExpectedClass*>,
-        "Type mismatch: The instance pointer is not compatible with this member function.");
-
-    // Pointer adjustment: Cast the pointer to the expected base class BEFORE it gets erased to a
-    // void*. This guarantees the compiler applies any necessary memory offsets if T inherits from
-    // ExpectedClass. Then pass the safely adjusted pointer into the erased context.
-    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
-    return push_func(trampoline<MemFn>(), safe_instance);
+    return push_func(trampoline<MemFn>(), detail::erase_member_ptr<MemFn>(instance));
   }
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   [[gnu::always_inline]] bool push_from_isr(T* instance) {
-    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
-    static_assert(
-        std::is_convertible_v<T*, ExpectedClass*>,
-        "Type mismatch: The instance pointer is not compatible with this member function.");
-
-    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
-    return push_func_from_isr(trampoline<MemFn>(), safe_instance);
+    return push_func_from_isr(trampoline<MemFn>(), detail::erase_member_ptr<MemFn>(instance));
   }
 
   bool push_func(void (*execute)(void*), void* arg = nullptr);
   bool push_func_from_isr(void (*execute)(void*), void* arg = nullptr);
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   [[gnu::always_inline]] bool post_delayed(uint32_t delay_ms, T* instance) {
-    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
-    static_assert(
-        std::is_convertible_v<T*, ExpectedClass*>,
-        "Type mismatch: The instance pointer is not compatible with this member function.");
-
-    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
-    return post_delayed_func(delay_ms, trampoline<MemFn>(), safe_instance);
+    return post_delayed_func(delay_ms, trampoline<MemFn>(),
+                             detail::erase_member_ptr<MemFn>(instance));
   }
 
   template <auto MemFn, typename T>
+    requires detail::MemberCallbackFor<decltype(MemFn), T>
   [[gnu::always_inline]] bool post_delayed_from_isr(uint32_t delay_ms, T* instance) {
-    using ExpectedClass = typename detail::mem_fn_traits<decltype(MemFn)>::class_type;
-    static_assert(
-        std::is_convertible_v<T*, ExpectedClass*>,
-        "Type mismatch: The instance pointer is not compatible with this member function.");
-
-    ExpectedClass* safe_instance = static_cast<ExpectedClass*>(instance);
-    return post_delayed_func_from_isr(delay_ms, trampoline<MemFn>(), safe_instance);
+    return post_delayed_func_from_isr(delay_ms, trampoline<MemFn>(),
+                                      detail::erase_member_ptr<MemFn>(instance));
   }
 
   bool post_delayed_func(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr);
@@ -128,8 +105,8 @@ class MainLoop : private detail::MainLoopStorage<QueueSize, MaxDelayedTasks>, pu
  public:
   MainLoop()
       : Storage{},
-        MainLoopBase(xQueueCreateStatic(QueueSize, sizeof(AppCommand), this->Storage::storage,
-                                        &this->Storage::state),
+        MainLoopBase(xQueueCreateStatic(QueueSize, sizeof(AppCommand),
+                                        this->Storage::storage.data(), &this->Storage::state),
                      this->Storage::delayed_tasks) {}
 };
 

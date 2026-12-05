@@ -1,8 +1,10 @@
 #pragma once
 
 #include <esp_timer.h>
+#include <utility>
 
 #include "espbase/esp_result.hpp"
+#include "espbase/trampoline.hpp"
 
 class EspTimer {
  public:
@@ -12,14 +14,26 @@ class EspTimer {
   EspTimer(const EspTimer&) = delete;
   EspTimer& operator=(const EspTimer&) = delete;
 
+  EspTimer(EspTimer&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+  EspTimer& operator=(EspTimer&& other) noexcept {
+    if (this != &other) {
+      destroy();
+      handle_ = std::exchange(other.handle_, nullptr);
+    }
+    return *this;
+  }
+
+  explicit operator bool() const noexcept { return handle_ != nullptr; }
+
   template <auto MemberFunc, typename ClassType>
+    requires detail::MemberCallbackFor<decltype(MemberFunc), ClassType>
   EspResult<void> create(const char* name, ClassType* instance) {
     destroy();
 
     esp_timer_create_args_t args = {};
-    args.callback = [](void* arg) { (static_cast<ClassType*>(arg)->*MemberFunc)(); };
+    args.callback = trampoline<MemberFunc>();
     args.name = name;
-    args.arg = instance;
+    args.arg = detail::erase_member_ptr<MemberFunc>(instance);
     return esp_timer_create(&args, &handle_);
   }
 

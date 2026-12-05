@@ -60,7 +60,7 @@ class EspTaskBase {
   void notify(bool clear_stop = false);
   void request_stop();
   bool running() const { return task_handle_.load(std::memory_order_relaxed) != nullptr; }
-  bool is_stop_requested() const volatile { return stop_requested_; }
+  bool is_stop_requested() const { return stop_requested_.load(std::memory_order_acquire); }
   bool wait_for_notification(TickType_t ticks = portMAX_DELAY);
 
   void log_high_watermark();
@@ -69,8 +69,8 @@ class EspTaskBase {
   std::atomic<TaskHandle_t> task_handle_ = nullptr;
   SemaphoreHandle_t sync_sem_ = nullptr;
   SemaphoreHandle_t join_sem_ = nullptr;
-  volatile bool stop_requested_ = false;
-  volatile bool terminate_requested_ = false;
+  std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> terminate_requested_{false};
 
   PmLock pm_sleep_lock_{PmLock::NoLightSleep};
   PmLock pm_apb_lock_{PmLock::ApbFreqMax};

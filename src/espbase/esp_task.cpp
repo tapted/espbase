@@ -4,7 +4,7 @@
 
 void EspTaskBase::reset() {
   if (task_handle_ != nullptr) {
-    terminate_requested_ = true;
+    terminate_requested_.store(true, std::memory_order_release);
     if (sync_sem_) xSemaphoreGive(sync_sem_);
 
     // Graceful shutdown: Wait for the thread to acknowledge termination and exit cleanly.
@@ -32,12 +32,12 @@ void EspTaskBase::reset() {
 }
 
 void EspTaskBase::notify(bool clear_stop) {
-  if (clear_stop) stop_requested_ = false;
+  if (clear_stop) stop_requested_.store(false, std::memory_order_release);
   if (sync_sem_) xSemaphoreGive(sync_sem_);
 }
 
 void EspTaskBase::request_stop() {
-  stop_requested_ = true;
+  stop_requested_.store(true, std::memory_order_release);
   notify();
 }
 
@@ -89,8 +89,8 @@ EspResult<void> EspTaskBase::start_internal(const TaskConfig& config, TaskFuncti
 
   // We won the race! We own the initialization.
   TaskHandle_t new_handle = nullptr;
-  stop_requested_ = false;
-  terminate_requested_ = false;
+  stop_requested_.store(false, std::memory_order_release);
+  terminate_requested_.store(false, std::memory_order_release);
 
   // Delegate to derived classes for specific hardware provisioning.
   if (EspError err = on_task_claimed(config)) {

@@ -1,43 +1,75 @@
 #pragma once
 
+#include <concepts>
+#include <esp_attr.h>
 #include <utility>
 
 namespace detail {
-// Primary template
-template <typename T>
-struct mem_fn_traits;
 
-// Partial specialization to extract the class type (C), return type (R), and Args...
+template <typename T>
+struct mem_fn_traits {
+  static constexpr bool is_member_fn = false;
+};
+
 template <typename R, typename C, typename... Args>
 struct mem_fn_traits<R (C::*)(Args...)> {
+  static constexpr bool is_member_fn = true;
   using class_type = C;
+  using expected_ptr = C*;
   using return_type = R;
   using c_func_type = R (*)(void*, Args...);
+
+  template <auto MemFn>
+  static R invoke(void* ptr, Args... args) {
+    return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
+  }
+
+  template <auto MemFn>
+  static R IRAM_ATTR invoke_iram(void* ptr, Args... args) {
+    return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
+  }
 };
 
-// Support for const methods
 template <typename R, typename C, typename... Args>
 struct mem_fn_traits<R (C::*)(Args...) const> {
+  static constexpr bool is_member_fn = true;
   using class_type = C;
+  using expected_ptr = const C*;
   using return_type = R;
   using c_func_type = R (*)(void*, Args...);
+
+  template <auto MemFn>
+  static R invoke(void* ptr, Args... args) {
+    return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
+  }
+
+  template <auto MemFn>
+  static R IRAM_ATTR invoke_iram(void* ptr, Args... args) {
+    return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
+  }
 };
 
-// Support for noexcept methods (C++17+)
 template <typename R, typename C, typename... Args>
-struct mem_fn_traits<R (C::*)(Args...) noexcept> {
-  using class_type = C;
-  using return_type = R;
-  using c_func_type = R (*)(void*, Args...);
-};
+struct mem_fn_traits<R (C::*)(Args...) noexcept> : mem_fn_traits<R (C::*)(Args...)> {};
 
-// Support for const noexcept methods
 template <typename R, typename C, typename... Args>
-struct mem_fn_traits<R (C::*)(Args...) const noexcept> {
-  using class_type = C;
-  using return_type = R;
-  using c_func_type = R (*)(void*, Args...);
-};
+struct mem_fn_traits<R (C::*)(Args...) const noexcept> : mem_fn_traits<R (C::*)(Args...) const> {};
+
+template <typename MemFnT, typename T>
+concept MemberCallbackFor =
+    mem_fn_traits<MemFnT>::is_member_fn &&
+    std::convertible_to<T*, typename mem_fn_traits<MemFnT>::expected_ptr>;
+
+// Safely adjusts `instance` to the member function's declaring class (handling multiple
+// inheritance) before erasing to `void*`.
+template <auto MemFn, typename T>
+  requires MemberCallbackFor<decltype(MemFn), T>
+constexpr void* erase_member_ptr(T* instance) noexcept {
+  using ExpectedPtr = typename mem_fn_traits<decltype(MemFn)>::expected_ptr;
+  ExpectedPtr safe_instance = static_cast<ExpectedPtr>(instance);
+  return const_cast<void*>(static_cast<const void*>(safe_instance));
+}
+
 }  // namespace detail
 
 /**
@@ -48,15 +80,17 @@ struct mem_fn_traits<R (C::*)(Args...) const noexcept> {
  * @example `{ .callback = trampoline<&MyClass::my_method>(), .user_ctx = this }`
  */
 template <auto MemFn>
-constexpr typename detail::mem_fn_traits<decltype(MemFn)>::c_func_type trampoline() {
-  using Traits = detail::mem_fn_traits<decltype(MemFn)>;
-  using T = typename Traits::class_type;
-  using R = typename Traits::return_type;
-  using CFunc = typename Traits::c_func_type;
+  requires detail::mem_fn_traits<decltype(MemFn)>::is_member_fn
+constexpr typename detail::mem_fn_traits<decltype(MemFn)>::c_func_type trampoline() noexcept {
+  return &detail::mem_fn_traits<decltype(MemFn)>::template invoke<MemFn>;
+}
 
-  // The generic lambda naturally decays to CFunc when explicitly cast.
-  // The compiler deduces `auto...` to perfectly match `Args...`.
-  return static_cast<CFunc>([](void* ptr, auto... args) -> R {
-    return (static_cast<T*>(ptr)->*MemFn)(std::forward<decltype(args)>(args)...);
-  });
+/**
+ * @brief IRAM-resident variant of trampoline<MemFn>() for ISR callbacks (e.g., GPIO ISRs).
+ * Target member functions should also be marked IRAM_ATTR if ESP_INTR_FLAG_IRAM is used.
+ */
+template <auto MemFn>
+  requires detail::mem_fn_traits<decltype(MemFn)>::is_member_fn
+constexpr typename detail::mem_fn_traits<decltype(MemFn)>::c_func_type iram_trampoline() noexcept {
+  return &detail::mem_fn_traits<decltype(MemFn)>::template invoke_iram<MemFn>;
 }
