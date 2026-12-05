@@ -127,33 +127,31 @@ void MainLoopTaskBase::app_loop_step() {
     goto exit_decrement;
   }
 
-  // TRANSIENT PM LOCKS: Acquire only for the duration of this function
-  pm_sleep_lock_.acquire_if_enabled();
-  pm_apb_lock_.acquire_if_enabled();
+  // TRANSIENT PM LOCKS: Acquire only for the duration of this step (released before exit_decrement)
+  {
+    ScopedPmLock sleep_guard(pm_sleep_lock_);
+    ScopedPmLock apb_guard(pm_apb_lock_);
 
-  if (stop_requested_) {
-    on_stop();
-    // Try to deactivate, but ONLY if notify() hasn't bumped the version while we were running
-    sequence_version_.compare_exchange_strong(current_version, 0, std::memory_order_release);
-  } else {
-    std::optional<uint32_t> delay_ms = on_step();
-
-    if (delay_ms.has_value()) {
-      if (!terminate_requested_ && timer_handle_) {
-        // Always stop before starting to handle rapid-fire notify steps
-        esp_timer_stop(timer_handle_);
-        esp_timer_start_once(timer_handle_, *delay_ms * 1000ULL);
-      }
-    } else {
-      on_stop();  // Natural completion
+    if (stop_requested_) {
+      on_stop();
       // Try to deactivate, but ONLY if notify() hasn't bumped the version while we were running
       sequence_version_.compare_exchange_strong(current_version, 0, std::memory_order_release);
+    } else {
+      std::optional<uint32_t> delay_ms = on_step();
+
+      if (delay_ms.has_value()) {
+        if (!terminate_requested_ && timer_handle_) {
+          // Always stop before starting to handle rapid-fire notify steps
+          esp_timer_stop(timer_handle_);
+          esp_timer_start_once(timer_handle_, *delay_ms * 1000ULL);
+        }
+      } else {
+        on_stop();  // Natural completion
+        // Try to deactivate, but ONLY if notify() hasn't bumped the version while we were running
+        sequence_version_.compare_exchange_strong(current_version, 0, std::memory_order_release);
+      }
     }
   }
-
-  // Release immediately so the ESP32 can sleep during the timer delay
-  pm_sleep_lock_.release();
-  pm_apb_lock_.release();
 
 exit_decrement:
   // UAF Guard: Decrement and wake the destructor if it is waiting

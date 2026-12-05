@@ -50,3 +50,26 @@ class PmLock {
   LockType lock_type_;
   bool acquired_ = false;
 };
+
+// Scoped RAII guard that acquires a PmLock (if enabled and not already held) for the current scope.
+class ScopedPmLock {
+ public:
+  explicit ScopedPmLock(PmLock& lock) : lock_(lock) {
+    if (!lock_.is_acquired()) {
+      lock_.acquire_if_enabled();
+      owns_lock_ = lock_.is_acquired();
+    }
+  }
+  ~ScopedPmLock() {
+    if (owns_lock_) lock_.release();
+  }
+
+  ScopedPmLock(const ScopedPmLock&) = delete;
+  ScopedPmLock& operator=(const ScopedPmLock&) = delete;
+  ScopedPmLock(ScopedPmLock&&) = delete;
+  ScopedPmLock& operator=(ScopedPmLock&&) = delete;
+
+ private:
+  PmLock& lock_;
+  bool owns_lock_ = false;
+};
