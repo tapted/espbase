@@ -11,24 +11,20 @@ void MainLoopBase::timer_callback(TimerHandle_t xTimer) {
   portEXIT_CRITICAL(&task->loop->delay_mux_);
 }
 
-void MainLoopBase::init(QueueHandle_t queue, DelayedTask* delayed_tasks, size_t max_delayed_tasks) {
-  queue_ = queue;
-  delayed_tasks_ = delayed_tasks;
-  max_delayed_tasks_ = max_delayed_tasks;
-
-  for (size_t i = 0; i < max_delayed_tasks_; ++i) {
-    delayed_tasks_[i].loop = this;
+MainLoopBase::MainLoopBase(QueueHandle_t queue, std::span<DelayedTask> delayed_tasks)
+    : queue_(queue), delayed_tasks_(delayed_tasks) {
+  for (auto& dt : delayed_tasks_) {
+    dt.loop = this;
     // Period is 1 tick initially; it will be overwritten when dispatched.
-    delayed_tasks_[i].timer_handle = xTimerCreateStatic(
-        "delay", 1, pdFALSE, &delayed_tasks_[i], timer_callback, &delayed_tasks_[i].timer_state);
+    dt.timer_handle = xTimerCreateStatic("delay", 1, pdFALSE, &dt, timer_callback, &dt.timer_state);
   }
 }
 
 MainLoopBase::DelayedTask* IRAM_ATTR MainLoopBase::claim_slot_unlocked() {
-  for (size_t i = 0; i < max_delayed_tasks_; ++i) {
-    if (!delayed_tasks_[i].in_use) {
-      delayed_tasks_[i].in_use = true;
-      return &delayed_tasks_[i];
+  for (auto& dt : delayed_tasks_) {
+    if (!dt.in_use) {
+      dt.in_use = true;
+      return &dt;
     }
   }
   return nullptr;

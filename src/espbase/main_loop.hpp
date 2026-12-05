@@ -7,6 +7,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <freertos/timers.h>
+#include <span>
 #include <type_traits>
 
 #include "espbase/trampoline.hpp"
@@ -16,20 +17,35 @@ struct AppCommand {
   void (*execute)(void*);
 };
 
+class MainLoopBase;
+
+namespace detail {
+
+struct MainLoopDelayedTask {
+  AppCommand cmd{};
+  MainLoopBase* loop = nullptr;
+  StaticTimer_t timer_state{};
+  TimerHandle_t timer_handle = nullptr;
+  bool in_use = false;
+};
+
+template <size_t QueueSize, size_t MaxDelayedTasks>
+struct MainLoopStorage {
+  StaticQueue_t state;
+  uint8_t storage[QueueSize * sizeof(AppCommand)];
+  MainLoopDelayedTask delayed_tasks[MaxDelayedTasks];
+};
+
+}  // namespace detail
+
 // Non-template base so IRAM_ATTR ISR paths and flash-only task paths are compiled once in
 // main_loop.cpp (avoiding Xtensa literal-pool issues on template COMDAT sections and keeping
 // task-context logging out of IRAM).
 class MainLoopBase {
  protected:
-  struct DelayedTask {
-    AppCommand cmd;
-    MainLoopBase* loop;
-    StaticTimer_t timer_state;
-    TimerHandle_t timer_handle = nullptr;
-    bool in_use = false;
-  };
+  using DelayedTask = detail::MainLoopDelayedTask;
 
-  void init(QueueHandle_t queue, DelayedTask* delayed_tasks, size_t max_delayed_tasks);
+  MainLoopBase(QueueHandle_t queue, std::span<DelayedTask> delayed_tasks);
 
  public:
   template <auto MemFn, typename T>
@@ -98,26 +114,23 @@ class MainLoopBase {
   [[gnu::noinline]] bool post_delayed_func_from_task(uint32_t delay_ms, void (*execute)(void*),
                                                      void* arg);
 
-  QueueHandle_t queue_ = nullptr;
-  DelayedTask* delayed_tasks_ = nullptr;
-  size_t max_delayed_tasks_ = 0;
+  const QueueHandle_t queue_;
+  const std::span<DelayedTask> delayed_tasks_;
   portMUX_TYPE delay_mux_ = portMUX_INITIALIZER_UNLOCKED;
 
   inline static thread_local bool is_in_main_loop_;
 };
 
 template <size_t QueueSize = 128, size_t MaxDelayedTasks = 16>
-class MainLoop : public MainLoopBase {
- public:
-  MainLoop() {
-    init(xQueueCreateStatic(QueueSize, sizeof(AppCommand), storage_, &state_), delayed_tasks_,
-         MaxDelayedTasks);
-  }
+class MainLoop : private detail::MainLoopStorage<QueueSize, MaxDelayedTasks>, public MainLoopBase {
+  using Storage = detail::MainLoopStorage<QueueSize, MaxDelayedTasks>;
 
- private:
-  StaticQueue_t state_;
-  uint8_t storage_[QueueSize * sizeof(AppCommand)];
-  DelayedTask delayed_tasks_[MaxDelayedTasks];
+ public:
+  MainLoop()
+      : Storage{},
+        MainLoopBase(xQueueCreateStatic(QueueSize, sizeof(AppCommand), this->Storage::storage,
+                                        &this->Storage::state),
+                     this->Storage::delayed_tasks) {}
 };
 
 inline MainLoop main_loop;
