@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cassert>
+#include <cstdlib>
 #include <esp_err.h>
 #include <esp_log.h>
 #include <optional>
@@ -82,19 +82,19 @@ class [[nodiscard]] EspResult : public EspResultBase {
   constexpr EspResult(EspError e);
 
   T& operator*() {
-    assert(value_.has_value());
+    if (!value_) std::abort();
     return *value_;
   }
   T* operator->() {
-    assert(value_.has_value());
+    if (!value_) std::abort();
     return &(*value_);
   }
   const T& operator*() const {
-    assert(value_.has_value());
+    if (!value_) std::abort();
     return *value_;
   }
   const T* operator->() const {
-    assert(value_.has_value());
+    if (!value_) std::abort();
     return &(*value_);
   }
 
@@ -122,7 +122,7 @@ class EspResult<void> : public EspResultBase {
   constexpr EspResult(EspError e);
 
   // Overload log_error to act as a pass-through
-  EspResult<void> log_error(const char* tag, const char* msg) const {
+  EspResult<void> log_error(const char* tag, const char* msg) const {  // NOLINT(bugprone-derived-method-shadowing-base-method)
     EspResultBase::log_error(tag, msg);
     return *this;
   }
@@ -158,7 +158,7 @@ class [[nodiscard]] EspError {
   static EspError check(EspResult<void> err) { return EspError(err); }
 
   template <typename T>
-  static EspError check(EspResult<T>&& res, T* out_val) {
+  static EspError check(EspResult<T>&& res, T* out_val) {  // NOLINT(cppcoreguidelines-rvalue-reference-param-not-moved)
     if (res && out_val) {
       *out_val = std::move(*res);  // Extract value via move on success
     }

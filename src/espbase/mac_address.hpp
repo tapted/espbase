@@ -7,8 +7,9 @@
 // Represents a MAC address (6 bytes) and provides utility functions for formatting and comparison.
 class MacAddress {
  public:
-  constexpr MacAddress() : bytes_{0} {}
-  constexpr MacAddress(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4, uint8_t b5)
+  constexpr MacAddress() noexcept : bytes_{0} {}
+  constexpr MacAddress(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uint8_t b4,
+                       uint8_t b5) noexcept
       : bytes_{b0, b1, b2, b3, b4, b5} {}
   explicit MacAddress(const uint8_t* buffer);
 

@@ -143,10 +143,10 @@ struct GpioIsrArgTrampoline {
   static void IRAM_ATTR invoke(void* arg) {
     if constexpr (std::is_pointer_v<Param>) {
       Fn(static_cast<Param>(arg));
-    } else if constexpr (sizeof(Param) == sizeof(uintptr_t)) {
-      Fn(std::bit_cast<Param>(reinterpret_cast<uintptr_t>(arg)));
+    } else if constexpr (sizeof(Param) == sizeof(void*)) {
+      Fn(std::bit_cast<Param>(arg));
     } else {
-      uintptr_t raw = reinterpret_cast<uintptr_t>(arg);
+      auto raw = std::bit_cast<uintptr_t>(arg);
       alignas(Param) unsigned char buf[sizeof(Param)];
       std::memcpy(buf, &raw, sizeof(Param));
       Fn(*std::launder(reinterpret_cast<const Param*>(buf)));
@@ -160,9 +160,10 @@ void* pack_isr_arg(Arg&& arg) {
   if constexpr (std::is_pointer_v<Param>) {
     return const_cast<void*>(static_cast<const void*>(val));
   } else {
+    static_assert(sizeof(uintptr_t) == sizeof(void*));
     uintptr_t raw = 0;
     std::memcpy(&raw, &val, sizeof(val));
-    return reinterpret_cast<void*>(raw);
+    return std::bit_cast<void*>(raw);
   }
 }
 
