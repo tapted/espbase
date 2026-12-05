@@ -75,8 +75,8 @@ EspResult<httpd_handle_t> install_network_logger_routes(httpd_handle_t server) {
   if (!server) {
     // No server - start one.
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    // Allow SPA, SSE stream, and standard REST requests concurrently
-    config.max_open_sockets = 4 + 3;  // "3 are reserved for internal use by the server"
+    // Allow SPA/REST + SSE stream concurrently ("3 are reserved for internal use by the server")
+    config.max_open_sockets = 2 + 3;
 
     // Automatically kill old dead connections if a new client tries to connect
     config.lru_purge_enable = true;

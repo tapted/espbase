@@ -98,7 +98,7 @@ class MainLoopBase {
   inline static thread_local bool is_in_main_loop_;
 };
 
-template <size_t QueueSize = 128, size_t MaxDelayedTasks = 16>
+template <size_t QueueSize = 32, size_t MaxDelayedTasks = 2>
 class MainLoop : private detail::MainLoopStorage<QueueSize, MaxDelayedTasks>, public MainLoopBase {
   using Storage = detail::MainLoopStorage<QueueSize, MaxDelayedTasks>;
 
