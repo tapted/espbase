@@ -87,23 +87,21 @@ EspResult<httpd_handle_t> install_network_logger_routes(httpd_handle_t server) {
     ESP_LOGI("HTTP", "Server started on port %d", config.server_port);
   }
 
-  httpd_uri_t index_uri = {
-      .uri = "/logs/",
-      .method = HTTP_GET,
-      .handler = index_handler,
-      .user_ctx = nullptr,
-  };
+  httpd_uri_t index_uri{};
+  index_uri.uri = "/logs/";
+  index_uri.method = HTTP_GET;
+  index_uri.handler = index_handler;
+  index_uri.user_ctx = nullptr;
   if (EspError err = httpd_register_uri_handler(server, &index_uri)) {
     httpd_stop(server);
     return err.log("HTTP", "Failed to register index handler");
   }
 
-  httpd_uri_t stream_uri = {
-      .uri = "/stream",
-      .method = HTTP_GET,
-      .handler = stream_log_handler,
-      .user_ctx = nullptr,
-  };
+  httpd_uri_t stream_uri{};
+  stream_uri.uri = "/stream";
+  stream_uri.method = HTTP_GET;
+  stream_uri.handler = stream_log_handler;
+  stream_uri.user_ctx = nullptr;
   if (EspError err = httpd_register_uri_handler(server, &stream_uri)) {
     httpd_stop(server);
     return err.log("HTTP", "Failed to register stream handler");

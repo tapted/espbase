@@ -6,6 +6,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <string_view>
 
 #if LV_USE_SDL || defined(__x86_64__)
 enum nvs_open_mode_t : uint8_t { NVS_READONLY, NVS_READWRITE, NVS_READWRITE_PURGE };
@@ -32,6 +36,23 @@ class NvsStore {
 
    private:
     const char* key_str_;
+  };
+
+  // Runtime-validated, NUL-terminated NVS key (1..15 chars) convertible to Key.
+  class DynamicKey {
+   public:
+    static std::optional<DynamicKey> from(std::string_view sv) {
+      if (sv.empty() || sv.size() >= kMaxKeyBuf) return std::nullopt;
+      DynamicKey dk;
+      std::memcpy(dk.buf_, sv.data(), sv.size());
+      dk.buf_[sv.size()] = '\0';
+      return dk;
+    }
+
+    operator Key() const { return Key(buf_); }
+
+   private:
+    KeyBuf buf_{};
   };
 
   // Rule of Zero: Pure constexpr default state
@@ -84,6 +105,13 @@ class NvsStore {
 
   EspResult<void> set_raw_blob(Key key, const void* data, size_t len);
   EspResult<void> get_raw_blob(Key key, void* data, size_t len) const;
+
+  // Variable-length blob helpers: read_raw_blob accepts any stored blob up to out.size()
+  // and returns the actual stored length.
+  EspResult<size_t> read_raw_blob(Key key, std::span<uint8_t> out) const;
+  EspResult<void> write_raw_blob(Key key, std::span<const uint8_t> data) {
+    return set_raw_blob(key, data.data(), data.size());
+  }
 
   template <typename T>
   EspResult<void> set_blob(Key key, const T& value) {

@@ -168,11 +168,10 @@ static esp_err_t get_handler(httpd_req_t* req) {
 }  // namespace
 
 EspResult<> install_favicon_route(httpd_handle_t server) {
-  httpd_uri_t favicon_uri = {
-      .uri = "/favicon.ico",
-      .method = HTTP_GET,
-      .handler = get_handler,
-      .user_ctx = nullptr,
-  };
+  httpd_uri_t favicon_uri{};
+  favicon_uri.uri = "/favicon.ico";
+  favicon_uri.method = HTTP_GET;
+  favicon_uri.handler = get_handler;
+  favicon_uri.user_ctx = nullptr;
   return httpd_register_uri_handler(server, &favicon_uri);
 }
