@@ -51,18 +51,18 @@ class PmLock {
   bool acquired_ = false;
 };
 
-// Scoped RAII guard that acquires a PmLock (if enabled and not already held) for the current scope.
+// Scoped RAII guard that acquires either a named PmLock (if enabled and not already held) or a
+// shared, thread-safe process-wide lock for the given LockType, releasing it on destruction.
 class ScopedPmLock {
  public:
-  explicit ScopedPmLock(PmLock& lock) : lock_(lock) {
-    if (!lock_.is_acquired()) {
-      lock_.acquire_if_enabled();
-      owns_lock_ = lock_.is_acquired();
+  explicit ScopedPmLock(PmLock& lock) : lock_(&lock) {
+    if (!lock_->is_acquired()) {
+      lock_->acquire_if_enabled();
+      owns_lock_ = lock_->is_acquired();
     }
   }
-  ~ScopedPmLock() {
-    if (owns_lock_) lock_.release();
-  }
+  explicit ScopedPmLock(PmLock::LockType lock_type);
+  ~ScopedPmLock();
 
   ScopedPmLock(const ScopedPmLock&) = delete;
   ScopedPmLock& operator=(const ScopedPmLock&) = delete;
@@ -70,6 +70,7 @@ class ScopedPmLock {
   ScopedPmLock& operator=(ScopedPmLock&&) = delete;
 
  private:
-  PmLock& lock_;
+  PmLock* lock_ = nullptr;
+  esp_pm_lock_handle_t shared_handle_ = nullptr;
   bool owns_lock_ = false;
 };
