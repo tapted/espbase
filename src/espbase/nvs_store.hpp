@@ -1,15 +1,18 @@
 /**
- * @file store.hpp
+ * @file nvs_store.hpp
  * @brief Zero-allocation RAII wrapper for ESP-IDF Non-Volatile Storage
  */
 
 #pragma once
 
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 #if LV_USE_SDL || defined(__x86_64__)
 enum nvs_open_mode_t : uint8_t { NVS_READONLY, NVS_READWRITE, NVS_READWRITE_PURGE };
@@ -19,6 +22,17 @@ typedef uint32_t nvs_handle_t;
 #endif
 
 #include "espbase/esp_result.hpp"
+
+// Exact fixed-width integer types natively supported by ESP-IDF NVS.
+template <typename T>
+concept NvsInteger =
+    std::same_as<T, int8_t> || std::same_as<T, uint8_t> ||
+    std::same_as<T, int16_t> || std::same_as<T, uint16_t> ||
+    std::same_as<T, int32_t> || std::same_as<T, uint32_t> ||
+    std::same_as<T, int64_t> || std::same_as<T, uint64_t>;
+
+template <typename T>
+concept NvsEnum = std::is_enum_v<T> && NvsInteger<std::underlying_type_t<T>>;
 
 class NvsStore {
  public:
@@ -87,12 +101,48 @@ class NvsStore {
 
   void close();
 
-  // --- Core API ---
-  EspResult<void> set_i32(Key key, int32_t value);
-  EspResult<int32_t> get_i32(Key key) const;
+  // --- Explicit Typed Scalar API ---
+  // Explicit method names prevent C++ integer promotions from silently changing on-flash NVS types.
+  EspResult<void> set_i8(Key key, int8_t value) { return set_int(key, value); }
+  EspResult<int8_t> get_i8(Key key) const { return get_int<int8_t>(key); }
 
-  EspResult<void> set_u32(Key key, uint32_t value);
-  EspResult<uint32_t> get_u32(Key key) const;
+  EspResult<void> set_u8(Key key, uint8_t value) { return set_int(key, value); }
+  EspResult<uint8_t> get_u8(Key key) const { return get_int<uint8_t>(key); }
+
+  EspResult<void> set_i16(Key key, int16_t value) { return set_int(key, value); }
+  EspResult<int16_t> get_i16(Key key) const { return get_int<int16_t>(key); }
+
+  EspResult<void> set_u16(Key key, uint16_t value) { return set_int(key, value); }
+  EspResult<uint16_t> get_u16(Key key) const { return get_int<uint16_t>(key); }
+
+  EspResult<void> set_i32(Key key, int32_t value) { return set_int(key, value); }
+  EspResult<int32_t> get_i32(Key key) const { return get_int<int32_t>(key); }
+
+  EspResult<void> set_u32(Key key, uint32_t value) { return set_int(key, value); }
+  EspResult<uint32_t> get_u32(Key key) const { return get_int<uint32_t>(key); }
+
+  EspResult<void> set_i64(Key key, int64_t value) { return set_int(key, value); }
+  EspResult<int64_t> get_i64(Key key) const { return get_int<int64_t>(key); }
+
+  EspResult<void> set_u64(Key key, uint64_t value) { return set_int(key, value); }
+  EspResult<uint64_t> get_u64(Key key) const { return get_int<uint64_t>(key); }
+
+  EspResult<void> set_bool(Key key, bool value) { return set_u8(key, value ? 1 : 0); }
+  EspResult<bool> get_bool(Key key) const {
+    auto res = get_u8(key);
+    return res ? EspResult<bool>::ok(*res != 0) : EspResult<bool>::fail(res.error());
+  }
+
+  template <NvsEnum E>
+  EspResult<void> set_enum(Key key, E value) {
+    return set_int(key, std::to_underlying(value));
+  }
+
+  template <NvsEnum E>
+  EspResult<E> get_enum(Key key) const {
+    auto res = get_int<std::underlying_type_t<E>>(key);
+    return res ? EspResult<E>::ok(static_cast<E>(*res)) : EspResult<E>::fail(res.error());
+  }
 
   // --- Zero-Allocation Strings ---
   EspResult<void> set_string(Key key, const char* value);
@@ -165,4 +215,10 @@ class NvsStore {
 
   // Private constructor invoked by the factory
   explicit NvsStore(nvs_handle_t handle) : handle_(handle) {}
+
+  template <NvsInteger T>
+  EspResult<void> set_int(Key key, T value);
+
+  template <NvsInteger T>
+  EspResult<T> get_int(Key key) const;
 };

@@ -5,6 +5,22 @@
 
 static const char* TAG = "NvsStore";
 
+namespace {
+
+template <NvsInteger T>
+struct NvsOps;
+
+template <> struct NvsOps<int8_t>   { static constexpr auto set = nvs_set_i8;  static constexpr auto get = nvs_get_i8;  };
+template <> struct NvsOps<uint8_t>  { static constexpr auto set = nvs_set_u8;  static constexpr auto get = nvs_get_u8;  };
+template <> struct NvsOps<int16_t>  { static constexpr auto set = nvs_set_i16; static constexpr auto get = nvs_get_i16; };
+template <> struct NvsOps<uint16_t> { static constexpr auto set = nvs_set_u16; static constexpr auto get = nvs_get_u16; };
+template <> struct NvsOps<int32_t>  { static constexpr auto set = nvs_set_i32; static constexpr auto get = nvs_get_i32; };
+template <> struct NvsOps<uint32_t> { static constexpr auto set = nvs_set_u32; static constexpr auto get = nvs_get_u32; };
+template <> struct NvsOps<int64_t>  { static constexpr auto set = nvs_set_i64; static constexpr auto get = nvs_get_i64; };
+template <> struct NvsOps<uint64_t> { static constexpr auto set = nvs_set_u64; static constexpr auto get = nvs_get_u64; };
+
+}  // namespace
+
 EspResult<void> NvsStore::init_flash() {
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -30,29 +46,34 @@ void NvsStore::close() {
   }
 }
 
-EspResult<void> NvsStore::set_i32(Key key, int32_t value) {
+template <NvsInteger T>
+EspResult<void> NvsStore::set_int(Key key, T value) {
   if (!handle_) return ESP_ERR_INVALID_STATE;
-  return nvs_set_i32(handle_, key, value);
+  return NvsOps<T>::set(handle_, key, value);
 }
 
-EspResult<int32_t> NvsStore::get_i32(Key key) const {
-  if (!handle_) return EspResult<int32_t>::fail(ESP_ERR_INVALID_STATE);
-  int32_t val;
-  if (esp_err_t err = nvs_get_i32(handle_, key, &val)) return EspResult<int32_t>::fail(err);
-  return EspResult<int32_t>::ok(val);
+template <NvsInteger T>
+EspResult<T> NvsStore::get_int(Key key) const {
+  if (!handle_) return EspResult<T>::fail(ESP_ERR_INVALID_STATE);
+  T val{};
+  if (esp_err_t err = NvsOps<T>::get(handle_, key, &val)) return EspResult<T>::fail(err);
+  return EspResult<T>::ok(val);
 }
 
-EspResult<void> NvsStore::set_u32(Key key, uint32_t value) {
-  if (!handle_) return ESP_ERR_INVALID_STATE;
-  return nvs_set_u32(handle_, key, value);
-}
+#define ESPBASE_INSTANTIATE_NVS_INT(T)                         \
+  template EspResult<void> NvsStore::set_int<T>(Key, T);       \
+  template EspResult<T> NvsStore::get_int<T>(Key) const;
 
-EspResult<uint32_t> NvsStore::get_u32(Key key) const {
-  if (!handle_) return EspResult<uint32_t>::fail(ESP_ERR_INVALID_STATE);
-  uint32_t val;
-  if (esp_err_t err = nvs_get_u32(handle_, key, &val)) return EspResult<uint32_t>::fail(err);
-  return EspResult<uint32_t>::ok(val);
-}
+ESPBASE_INSTANTIATE_NVS_INT(int8_t)
+ESPBASE_INSTANTIATE_NVS_INT(uint8_t)
+ESPBASE_INSTANTIATE_NVS_INT(int16_t)
+ESPBASE_INSTANTIATE_NVS_INT(uint16_t)
+ESPBASE_INSTANTIATE_NVS_INT(int32_t)
+ESPBASE_INSTANTIATE_NVS_INT(uint32_t)
+ESPBASE_INSTANTIATE_NVS_INT(int64_t)
+ESPBASE_INSTANTIATE_NVS_INT(uint64_t)
+
+#undef ESPBASE_INSTANTIATE_NVS_INT
 
 EspResult<void> NvsStore::set_string(Key key, const char* value) {
   if (!handle_) return ESP_ERR_INVALID_STATE;
