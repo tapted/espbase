@@ -1,5 +1,6 @@
 #include "espbase/boot/delayed_pm_enable.hpp"
 
+#include <bit>
 #include <esp_log.h>
 #include <esp_pm.h>
 #include <esp_sleep.h>
@@ -32,7 +33,8 @@ static void apply_pm_override(void* /*arg1*/, uint32_t /*arg2*/) {
   ESP_LOGW(TAG, "Boot button pressed. Tickless Idle disabled until next reboot.");
 }
 
-static void IRAM_ATTR boot_button_isr(GpioPin pin_boot) {
+static void IRAM_ATTR boot_button_isr(void* arg) {
+  GpioPin pin_boot = std::bit_cast<GpioPin>(arg);
   PmState was_active = s_state;
   s_state = PmState::PM_OVERRIDDEN;
   pin_boot.set_intr_type(GPIO_INTR_DISABLE);  // Never fire again.
@@ -93,8 +95,8 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
       s_state = PmState::BOOT_WINDOW_ALLOW_OVERRIDE;
     }
     GpioPin boot_pin{config.pin_boot};
-    GpioIsr::attach_detached<&boot_button_isr>(
-        boot_pin, {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, boot_pin)
+    GpioIsr::attach_detached(boot_pin, {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY},
+                             &boot_button_isr, std::bit_cast<void*>(boot_pin))
         .log_error(TAG, "Failed to attach boot button ISR");
   }
 

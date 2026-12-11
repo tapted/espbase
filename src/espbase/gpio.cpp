@@ -34,7 +34,7 @@ EspResult<> GpioPin::configure(GpioConfig config) const {
   return gpio_config(&io_conf);
 }
 
-EspResult<> GpioIsr::attach_raw(Config config, gpio_isr_t handler, void* arg) {
+EspResult<> GpioIsr::attach(Config config, gpio_isr_t handler, void* arg) {
   if (!handler) return ESP_ERR_INVALID_ARG;
   detach();
 
@@ -44,11 +44,11 @@ EspResult<> GpioIsr::attach_raw(Config config, gpio_isr_t handler, void* arg) {
     return err;
   }
 
-  return attach_existing_raw(config.intr, handler, arg, config.isr_flags, config.start_enabled);
+  return attach(config.intr, handler, arg, config.isr_flags, config.start_enabled);
 }
 
-EspResult<> GpioIsr::attach_existing_raw(gpio_int_type_t intr, gpio_isr_t handler, void* arg,
-                                         int isr_flags, bool start_enabled) {
+EspResult<> GpioIsr::attach(gpio_int_type_t intr, gpio_isr_t handler, void* arg, int isr_flags,
+                            bool start_enabled) {
   if (!handler) return ESP_ERR_INVALID_ARG;
   detach();
 

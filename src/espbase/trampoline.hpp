@@ -1,7 +1,6 @@
 #pragma once
 
 #include <concepts>
-#include <esp_attr.h>
 #include <utility>
 
 namespace detail {
@@ -23,11 +22,6 @@ struct mem_fn_traits<R (C::*)(Args...)> {
   static R invoke(void* ptr, Args... args) {
     return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
   }
-
-  template <auto MemFn>
-  static R IRAM_ATTR invoke_iram(void* ptr, Args... args) {
-    return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
-  }
 };
 
 template <typename R, typename C, typename... Args>
@@ -40,11 +34,6 @@ struct mem_fn_traits<R (C::*)(Args...) const> {
 
   template <auto MemFn>
   static R invoke(void* ptr, Args... args) {
-    return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
-  }
-
-  template <auto MemFn>
-  static R IRAM_ATTR invoke_iram(void* ptr, Args... args) {
     return (static_cast<expected_ptr>(ptr)->*MemFn)(std::forward<Args>(args)...);
   }
 };
@@ -83,14 +72,4 @@ template <auto MemFn>
   requires detail::mem_fn_traits<decltype(MemFn)>::is_member_fn
 constexpr typename detail::mem_fn_traits<decltype(MemFn)>::c_func_type trampoline() noexcept {
   return &detail::mem_fn_traits<decltype(MemFn)>::template invoke<MemFn>;
-}
-
-/**
- * @brief IRAM-resident variant of trampoline<MemFn>() for ISR callbacks (e.g., GPIO ISRs).
- * Target member functions should also be marked IRAM_ATTR if ESP_INTR_FLAG_IRAM is used.
- */
-template <auto MemFn>
-  requires detail::mem_fn_traits<decltype(MemFn)>::is_member_fn
-constexpr typename detail::mem_fn_traits<decltype(MemFn)>::c_func_type iram_trampoline() noexcept {
-  return &detail::mem_fn_traits<decltype(MemFn)>::template invoke_iram<MemFn>;
 }

@@ -1,19 +1,10 @@
 #pragma once
 
-#include <array>
-#include <bit>
 #include <cassert>
-#include <concepts>
-#include <cstddef>
-#include <cstdint>
-#include <cstring>
 #include <driver/gpio.h>
-#include <esp_attr.h>
-#include <type_traits>
 #include <utility>
 
 #include "espbase/esp_result.hpp"
-#include "espbase/trampoline.hpp"
 
 struct GpioConfig {
   gpio_mode_t mode = GPIO_MODE_INPUT;
@@ -21,17 +12,15 @@ struct GpioConfig {
   gpio_int_type_t intr = GPIO_INTR_DISABLE;
 };
 
-// Lightweight immutable value handle for a valid ESP-IDF GPIO pin (4 bytes, copy-constructible,
-// non-assignable). Use std::optional<GpioPin> when a pin may be unconnected (GPIO_NUM_NC).
+// Lightweight value handle for a valid ESP-IDF GPIO pin (4 bytes, trivially copyable).
+// Use std::optional<GpioPin> when a pin may be unconnected (GPIO_NUM_NC).
 class GpioPin {
  public:
   explicit constexpr GpioPin(gpio_num_t pin) : pin_(pin) {
     assert(pin >= 0 && pin < GPIO_NUM_MAX);
   }
-  constexpr GpioPin(const GpioPin&) = default;
-  GpioPin& operator=(const GpioPin&) = delete;
 
-  [[nodiscard]] constexpr gpio_num_t num() const noexcept { return pin_; }
+  constexpr gpio_num_t num() const { return pin_; }
   constexpr bool operator==(const GpioPin&) const = default;
 
   EspResult<> configure(GpioConfig config = {}) const;
@@ -55,104 +44,10 @@ class GpioPin {
   const gpio_num_t pin_;
 };
 
-namespace detail {
-
-template <typename T>
-struct gpio_isr_traits {
-  static constexpr bool is_void_fn = false;
-  static constexpr bool is_arg_fn = false;
-};
-
-template <>
-struct gpio_isr_traits<void (*)()> {
-  static constexpr bool is_void_fn = true;
-  static constexpr bool is_arg_fn = false;
-};
-
-template <>
-struct gpio_isr_traits<void (*)() noexcept> : gpio_isr_traits<void (*)()> {};
-
-template <typename Param>
-struct gpio_isr_traits<void (*)(Param)> {
-  static constexpr bool is_void_fn = false;
-  static constexpr bool is_arg_fn = true;
-  using param_type = Param;
-};
-
-template <typename Param>
-struct gpio_isr_traits<void (*)(Param) noexcept> : gpio_isr_traits<void (*)(Param)> {};
-
-template <typename Fn>
-concept GpioIsrVoidCallback = gpio_isr_traits<Fn>::is_void_fn;
-
-template <typename Fn, typename T>
-concept GpioIsrMemberCallback =
-    MemberCallbackFor<Fn, T> &&
-    std::same_as<typename mem_fn_traits<Fn>::c_func_type, gpio_isr_t>;
-
-template <typename Param>
-concept GpioIsrPackableArg =
-    std::is_pointer_v<Param> ||
-    (std::is_trivially_copyable_v<Param> && sizeof(Param) <= sizeof(void*));
-
-template <typename Fn, typename Arg>
-concept GpioIsrArgCallback =
-    gpio_isr_traits<Fn>::is_arg_fn &&
-    GpioIsrPackableArg<typename gpio_isr_traits<Fn>::param_type> &&
-    std::convertible_to<Arg, typename gpio_isr_traits<Fn>::param_type>;
-
-// IRAM-resident zero-allocation trampolines. Target callbacks should also be marked IRAM_ATTR
-// if ESP_INTR_FLAG_IRAM is used.
-template <auto Fn>
-struct GpioIsrVoidTrampoline {
-  static void IRAM_ATTR invoke(void*) { Fn(); }
-};
-
-template <auto Fn>
-struct GpioIsrArgTrampoline {
-  using Param = typename gpio_isr_traits<decltype(Fn)>::param_type;
-  static void IRAM_ATTR invoke(void* arg) {
-    if constexpr (std::is_pointer_v<Param>) {
-      Fn(static_cast<Param>(arg));
-    } else if constexpr (sizeof(Param) == sizeof(void*)) {
-      Fn(std::bit_cast<Param>(arg));
-    } else {
-      auto raw = std::bit_cast<uintptr_t>(arg);
-      std::array<std::byte, sizeof(Param)> buf{};
-      std::memcpy(buf.data(), &raw, sizeof(Param));
-      Fn(std::bit_cast<Param>(buf));
-    }
-  }
-};
-
-template <typename Param, typename Arg>
-void* pack_isr_arg(Arg&& arg) {
-  Param val = static_cast<Param>(std::forward<Arg>(arg));
-  if constexpr (std::is_pointer_v<Param>) {
-    return const_cast<void*>(static_cast<const void*>(val));
-  } else {
-    static_assert(sizeof(uintptr_t) == sizeof(void*));
-    uintptr_t raw = 0;
-    std::memcpy(&raw, &val, sizeof(val));
-    return std::bit_cast<void*>(raw);
-  }
-}
-
-template <auto Fn>
-constexpr gpio_isr_t resolve_arg_handler() {
-  using Param = typename gpio_isr_traits<decltype(Fn)>::param_type;
-  if constexpr (std::is_same_v<Param, void*>) {
-    return static_cast<gpio_isr_t>(Fn);  // Already exact gpio_isr_t; skip wrapper thunk.
-  } else {
-    return &GpioIsrArgTrampoline<Fn>::invoke;
-  }
-}
-
-}  // namespace detail
-
-// Move-only RAII wrapper for a GPIO interrupt handler. Lazily installs the ESP-IDF GPIO ISR
-// service only when needed (avoiding log spam when another component already installed it) and
-// removes the handler automatically on destruction unless release() is called.
+// Move-only RAII wrapper for a GPIO interrupt handler. Installs the ESP-IDF GPIO ISR service once
+// on first use and removes the handler automatically on destruction unless release() is called.
+// Handlers should be plain non-template `IRAM_ATTR` functions (not template trampolines, which
+// trigger Xtensa COMDAT `.literal.*` placement in flash).
 class GpioIsr {
  public:
   struct Config {
@@ -178,79 +73,14 @@ class GpioIsr {
   // call attach(intr_type, ...)). Defaults to GPIO_INTR_DISABLE so no edge fires prematurely.
   EspResult<> configure(GpioConfig config = {}) const { return pin_.configure(config); }
 
-  // --- Single-step attach: configure pin -> lazy-install & add ISR -> arm interrupt ---
+  // Single-step attach: configure pin -> ensure ISR service -> add handler -> arm interrupt.
+  EspResult<> attach(Config config, gpio_isr_t handler, void* arg = nullptr);
 
-  template <auto Callback>
-    requires detail::GpioIsrVoidCallback<decltype(Callback)>
-  EspResult<> attach(Config config) {
-    return attach_raw(config, &detail::GpioIsrVoidTrampoline<Callback>::invoke, nullptr);
-  }
-
-  template <auto MemFn, typename T>
-    requires detail::GpioIsrMemberCallback<decltype(MemFn), T>
-  EspResult<> attach(Config config, T* instance) {
-    return attach_raw(config, iram_trampoline<MemFn>(), detail::erase_member_ptr<MemFn>(instance));
-  }
-
-  template <auto Callback, typename Arg>
-    requires detail::GpioIsrArgCallback<decltype(Callback), Arg>
-  EspResult<> attach(Config config, Arg&& arg) {
-    using Param = typename detail::gpio_isr_traits<decltype(Callback)>::param_type;
-    return attach_raw(config, detail::resolve_arg_handler<Callback>(),
-                      detail::pack_isr_arg<Param>(std::forward<Arg>(arg)));
-  }
-
-  EspResult<> attach(Config config, gpio_isr_t handler, void* arg = nullptr) {
-    return attach_raw(config, handler, arg);
-  }
-
-  // --- Two-step attach: pin already configured via configure(); attach handler & arm intr ---
-
-  template <auto Callback>
-    requires detail::GpioIsrVoidCallback<decltype(Callback)>
-  EspResult<> attach(gpio_int_type_t intr, int isr_flags = 0, bool start_enabled = true) {
-    return attach_existing_raw(intr, &detail::GpioIsrVoidTrampoline<Callback>::invoke, nullptr,
-                               isr_flags, start_enabled);
-  }
-
-  template <auto MemFn, typename T>
-    requires detail::GpioIsrMemberCallback<decltype(MemFn), T>
-  EspResult<> attach(gpio_int_type_t intr, T* instance, int isr_flags = 0,
-                     bool start_enabled = true) {
-    return attach_existing_raw(intr, iram_trampoline<MemFn>(),
-                               detail::erase_member_ptr<MemFn>(instance), isr_flags, start_enabled);
-  }
-
-  template <auto Callback, typename Arg>
-    requires detail::GpioIsrArgCallback<decltype(Callback), Arg>
-  EspResult<> attach(gpio_int_type_t intr, Arg&& arg, int isr_flags = 0,
-                     bool start_enabled = true) {
-    using Param = typename detail::gpio_isr_traits<decltype(Callback)>::param_type;
-    return attach_existing_raw(intr, detail::resolve_arg_handler<Callback>(),
-                               detail::pack_isr_arg<Param>(std::forward<Arg>(arg)), isr_flags,
-                               start_enabled);
-  }
-
+  // Two-step attach: pin already configured via configure(); attach handler & arm interrupt.
   EspResult<> attach(gpio_int_type_t intr, gpio_isr_t handler, void* arg = nullptr,
-                     int isr_flags = 0, bool start_enabled = true) {
-    return attach_existing_raw(intr, handler, arg, isr_flags, start_enabled);
-  }
+                     int isr_flags = 0, bool start_enabled = true);
 
-  // --- Fire-and-forget helpers (attach and relinquish RAII ownership) ---
-
-  template <auto Callback, typename... Args>
-  static EspResult<> attach_detached(GpioPin pin, Config config, Args&&... args) {
-    GpioIsr isr{pin};
-    EspResult<> res = isr.attach<Callback>(config, std::forward<Args>(args)...);
-    if (res) isr.release();
-    return res;
-  }
-
-  template <auto Callback, typename... Args>
-  static EspResult<> attach_detached(gpio_num_t pin, Config config, Args&&... args) {
-    return attach_detached<Callback>(GpioPin{pin}, config, std::forward<Args>(args)...);
-  }
-
+  // Fire-and-forget helpers (attach and relinquish RAII ownership).
   static EspResult<> attach_detached(GpioPin pin, Config config, gpio_isr_t handler,
                                      void* arg = nullptr) {
     GpioIsr isr{pin};
@@ -277,10 +107,6 @@ class GpioIsr {
   constexpr explicit operator bool() const { return attached_; }
 
  private:
-  EspResult<> attach_raw(Config config, gpio_isr_t handler, void* arg);
-  EspResult<> attach_existing_raw(gpio_int_type_t intr, gpio_isr_t handler, void* arg,
-                                  int isr_flags, bool start_enabled);
-
   const GpioPin pin_;
   bool attached_ = false;
 };
