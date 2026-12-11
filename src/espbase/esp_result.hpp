@@ -22,9 +22,15 @@ class [[nodiscard]] EspResultBase {
  public:
   constexpr explicit operator bool() const noexcept { return err_ == ESP_OK; }
   constexpr esp_err_t error() const noexcept { return err_; }
-  esp_err_t log_error(const char* tag, const char* msg) const {
-    if (err_ != ESP_OK) {
+  esp_err_t log_error(const char* tag, const char* msg, esp_err_t ignore = ESP_OK) const {
+    if (err_ != ESP_OK && err_ != ignore) {
       ESP_LOGE(tag, "%s: %s(0x%x)", msg, esp_err_to_name(err_), err_);
+    }
+    return err_;
+  }
+  esp_err_t log_warn(const char* tag, const char* msg, esp_err_t ignore = ESP_OK) const {
+    if (err_ != ESP_OK && err_ != ignore) {
+      ESP_LOGW(tag, "%s: %s(0x%x)", msg, esp_err_to_name(err_), err_);
     }
     return err_;
   }
@@ -107,12 +113,27 @@ class [[nodiscard]] EspResult : public EspResultBase {
     return std::move(value_).value_or(std::forward<U>(default_value));
   }
 
+  template <typename F>
+  T value_or_else(F&& fn) && {
+    return value_ ? std::move(*value_) : std::forward<F>(fn)(err_);
+  }
+
+  template <typename F>
+  EspResult<T> inspect_error(F&& fn) && {
+    if (err_ != ESP_OK) std::forward<F>(fn)(err_);
+    return std::move(*this);
+  }
+
   // Allow explicit stripping of the value for easy returns of results that don't need the value.
   EspResult<void> strip() const;
 
-  // Overload log_error to act as a pass-through. Use std::move if needed.
-  EspResult<T> log_error(const char* tag, const char* msg) && {
-    EspResultBase::log_error(tag, msg);
+  // Overload log_error/log_warn to act as a pass-through. Use std::move if needed.
+  EspResult<T> log_error(const char* tag, const char* msg, esp_err_t ignore = ESP_OK) && {
+    EspResultBase::log_error(tag, msg, ignore);
+    return std::move(*this);
+  }
+  EspResult<T> log_warn(const char* tag, const char* msg, esp_err_t ignore = ESP_OK) && {
+    EspResultBase::log_warn(tag, msg, ignore);
     return std::move(*this);
   }
 };
@@ -130,9 +151,18 @@ class EspResult<void> : public EspResultBase {
   constexpr EspResult(esp_err_t e = ESP_OK) : EspResultBase(e) {}
   constexpr EspResult(EspError e);
 
-  // Overload log_error to act as a pass-through
-  EspResult<void> log_error(const char* tag, const char* msg) const {  // NOLINT(bugprone-derived-method-shadowing-base-method)
-    EspResultBase::log_error(tag, msg);
+  // Overload log_error/log_warn to act as a pass-through
+  EspResult<void> log_error(const char* tag, const char* msg, esp_err_t ignore = ESP_OK) const {  // NOLINT(bugprone-derived-method-shadowing-base-method)
+    EspResultBase::log_error(tag, msg, ignore);
+    return *this;
+  }
+  EspResult<void> log_warn(const char* tag, const char* msg, esp_err_t ignore = ESP_OK) const {  // NOLINT(bugprone-derived-method-shadowing-base-method)
+    EspResultBase::log_warn(tag, msg, ignore);
+    return *this;
+  }
+  template <typename F>
+  EspResult<void> inspect_error(F&& fn) const {
+    if (err_ != ESP_OK) std::forward<F>(fn)(err_);
     return *this;
   }
 };

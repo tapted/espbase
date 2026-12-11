@@ -178,3 +178,120 @@ TEST(EspResultTest, MoveOnlyTypeChaining) {
   EXPECT_FALSE(rvalue_res);
   EXPECT_EQ(rvalue_res.error(), ESP_FAIL);
 }
+
+// 7. Test log_error/log_warn with ignore parameter and value_or chaining
+TEST(EspResultTest, LogErrorAndWarnIgnore) {
+  // Error logged when not ignored
+  testing::internal::CaptureStdout();
+  int v1 = EspResult<int>::fail(ESP_ERR_INVALID_STATE)
+               .log_error("TEST", "op failed", ESP_ERR_NOT_FOUND)
+               .value_or(7);
+  std::string out1 = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(v1, 7);
+  EXPECT_NE(out1.find("E (TEST) op failed"), std::string::npos);
+
+  // Error suppressed when matching ignore
+  testing::internal::CaptureStdout();
+  int v2 = EspResult<int>::fail(ESP_ERR_NOT_FOUND)
+               .log_error("TEST", "op failed", ESP_ERR_NOT_FOUND)
+               .value_or(9);
+  std::string out2 = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(v2, 9);
+  EXPECT_TRUE(out2.empty());
+
+  // log_warn logs W (...) on unexpected error, suppresses on ignored error, silent on ok
+  testing::internal::CaptureStdout();
+  int v3 = EspResult<int>::fail(ESP_ERR_INVALID_ARG)
+               .log_warn("TEST", "read key", ESP_ERR_NOT_FOUND)
+               .value_or(11);
+  std::string out3 = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(v3, 11);
+  EXPECT_NE(out3.find("W (TEST) read key"), std::string::npos);
+
+  testing::internal::CaptureStdout();
+  int v4 = EspResult<int>::fail(ESP_ERR_NOT_FOUND)
+               .log_warn("TEST", "read key", ESP_ERR_NOT_FOUND)
+               .value_or(12);
+  std::string out4 = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(v4, 12);
+  EXPECT_TRUE(out4.empty());
+
+  testing::internal::CaptureStdout();
+  int v5 = EspResult<int>::ok(99)
+               .log_warn("TEST", "read key", ESP_ERR_NOT_FOUND)
+               .value_or(12);
+  std::string out5 = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(v5, 99);
+  EXPECT_TRUE(out5.empty());
+}
+
+TEST(EspResultTest, VoidLogWarnAndInspectError) {
+  testing::internal::CaptureStdout();
+  auto ignored = EspResult<void>(ESP_ERR_NOT_FOUND).log_warn("TEST", "missing", ESP_ERR_NOT_FOUND);
+  std::string out_ignored = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(ignored.error(), ESP_ERR_NOT_FOUND);
+  EXPECT_TRUE(out_ignored.empty());
+
+  testing::internal::CaptureStdout();
+  auto warned = EspResult<void>(ESP_FAIL).log_warn("TEST", "unexpected", ESP_ERR_NOT_FOUND);
+  std::string out_warned = testing::internal::GetCapturedStdout();
+  EXPECT_EQ(warned.error(), ESP_FAIL);
+  EXPECT_NE(out_warned.find("W (TEST) unexpected"), std::string::npos);
+
+  esp_err_t seen = ESP_OK;
+  auto ok_res = EspResult<void>(ESP_OK).inspect_error([&](esp_err_t e) { seen = e; });
+  EXPECT_TRUE(ok_res);
+  EXPECT_EQ(seen, ESP_OK);
+
+  auto err_res = EspResult<void>(ESP_ERR_TIMEOUT).inspect_error([&](esp_err_t e) { seen = e; });
+  EXPECT_FALSE(err_res);
+  EXPECT_EQ(seen, ESP_ERR_TIMEOUT);
+}
+
+// 8. Test inspect_error and value_or_else
+TEST(EspResultTest, InspectError) {
+  esp_err_t seen = ESP_OK;
+  int ok_val = EspResult<int>::ok(42)
+                   .inspect_error([&](esp_err_t e) { seen = e; })
+                   .value_or(0);
+  EXPECT_EQ(ok_val, 42);
+  EXPECT_EQ(seen, ESP_OK);
+
+  int err_val = EspResult<int>::fail(ESP_ERR_NO_MEM)
+                    .inspect_error([&](esp_err_t e) { seen = e; })
+                    .value_or(123);
+  EXPECT_EQ(err_val, 123);
+  EXPECT_EQ(seen, ESP_ERR_NO_MEM);
+
+  // Works with move-only types
+  MoveOnly moved = EspResult<MoveOnly>::ok(MoveOnly(55))
+                       .inspect_error([&](esp_err_t) { FAIL(); })
+                       .value_or(MoveOnly(0));
+  EXPECT_EQ(moved.value, 55);
+}
+
+TEST(EspResultTest, ValueOrElse) {
+  // Callback is not invoked on success (lazy evaluation)
+  bool called = false;
+  int ok_val = EspResult<int>::ok(77).value_or_else([&](esp_err_t) {
+    called = true;
+    return -1;
+  });
+  EXPECT_EQ(ok_val, 77);
+  EXPECT_FALSE(called);
+
+  // Callback receives the error code on failure
+  esp_err_t seen = ESP_OK;
+  int err_val = EspResult<int>::fail(ESP_ERR_TIMEOUT).value_or_else([&](esp_err_t e) {
+    seen = e;
+    return 999;
+  });
+  EXPECT_EQ(err_val, 999);
+  EXPECT_EQ(seen, ESP_ERR_TIMEOUT);
+
+  // Works with move-only types
+  MoveOnly fallback = EspResult<MoveOnly>::fail(ESP_FAIL).value_or_else([](esp_err_t) {
+    return MoveOnly(88);
+  });
+  EXPECT_EQ(fallback.value, 88);
+}
