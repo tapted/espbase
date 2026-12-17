@@ -17,6 +17,7 @@ enable_testing()
 
 add_executable(espbase_tests
     espbase/esp_result_test.cpp
+    espbase/intrusive_list_test.cpp
 )
 
 target_include_directories(espbase_tests PRIVATE
