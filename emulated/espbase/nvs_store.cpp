@@ -51,9 +51,56 @@ EspResult<T> NvsStore::get_int(Key key) const {
   }
 }
 
-#define ESPBASE_INSTANTIATE_NVS_INT(T)                         \
-  template EspResult<void> NvsStore::set_int<T>(Key, T);       \
-  template EspResult<T> NvsStore::get_int<T>(Key) const;
+template <NvsInteger T>
+T NvsStore::load_int_checked(const NvsStore& store, Key ns, Key key, T fallback) {
+  return store.get_int<T>(key)
+      .log_warn(static_cast<const char*>(ns), static_cast<const char*>(key), ESP_ERR_NVS_NOT_FOUND)
+      .value_or(fallback);
+}
+
+template <NvsInteger T>
+T NvsStore::load_int_checked(Key ns, Key key, T fallback) {
+  auto store = NvsStore::open(ns, NVS_READONLY);
+  if (!store) {
+    if (store.error() != ESP_ERR_NVS_NOT_FOUND) {
+      store.strip().log_warn(static_cast<const char*>(ns), static_cast<const char*>(key));
+    }
+    return fallback;
+  }
+  return load_int_checked<T>(*store, ns, key, fallback);
+}
+
+template <NvsInteger T>
+EspResult<void> NvsStore::save_int_checked(NvsStore& store, Key ns, Key key, T value) {
+  EspResult<void> res = store.set_int<T>(key, value);
+  if (!res) {
+    res.log_error(static_cast<const char*>(ns), static_cast<const char*>(key));
+  }
+  return res;
+}
+
+template <NvsInteger T>
+EspResult<void> NvsStore::save_int_checked(Key ns, Key key, T value) {
+  auto store = NvsStore::open(ns, NVS_READWRITE);
+  if (!store) {
+    store.strip().log_error(static_cast<const char*>(ns), static_cast<const char*>(key));
+    return store.error();
+  }
+  if (EspError err = save_int_checked<T>(*store, ns, key, value)) return err;
+  EspResult<void> commit_res = store->commit();
+  if (!commit_res) {
+    commit_res.log_error(static_cast<const char*>(ns), static_cast<const char*>(key));
+  }
+  return commit_res;
+}
+
+#define ESPBASE_INSTANTIATE_NVS_INT(T)                                            \
+  template EspResult<void> NvsStore::set_int<T>(Key, T);                          \
+  template EspResult<T> NvsStore::get_int<T>(Key) const;                          \
+  template T NvsStore::load_int_checked<T>(const NvsStore&, Key, Key, T);         \
+  template T NvsStore::load_int_checked<T>(Key, Key, T);                          \
+  template EspResult<void> NvsStore::save_int_checked<T>(NvsStore&, Key, Key, T); \
+  template EspResult<void> NvsStore::save_int_checked<T>(Key, Key, T);
 
 ESPBASE_INSTANTIATE_NVS_INT(int8_t)
 ESPBASE_INSTANTIATE_NVS_INT(uint8_t)
@@ -117,4 +164,48 @@ EspResult<size_t> NvsStore::read_raw_blob(Key key, std::span<uint8_t> out) const
 
 EspResult<void> NvsStore::commit() {
   return ESP_OK;
+}
+
+bool NvsStore::load_blob_checked(const NvsStore& store, Key ns, Key key, void* out, size_t len) {
+  EspResult<void> res = store.get_raw_blob(key, out, len);
+  if (!res) {
+    res.log_warn(static_cast<const char*>(ns), static_cast<const char*>(key),
+                 ESP_ERR_NVS_NOT_FOUND);
+    return false;
+  }
+  return true;
+}
+
+bool NvsStore::load_blob_checked(Key ns, Key key, void* out, size_t len) {
+  auto store = NvsStore::open(ns, NVS_READONLY);
+  if (!store) {
+    if (store.error() != ESP_ERR_NVS_NOT_FOUND) {
+      store.strip().log_warn(static_cast<const char*>(ns), static_cast<const char*>(key));
+    }
+    return false;
+  }
+  return load_blob_checked(*store, ns, key, out, len);
+}
+
+EspResult<void> NvsStore::save_blob_checked(NvsStore& store, Key ns, Key key, const void* data,
+                                            size_t len) {
+  EspResult<void> res = store.set_raw_blob(key, data, len);
+  if (!res) {
+    res.log_error(static_cast<const char*>(ns), static_cast<const char*>(key));
+  }
+  return res;
+}
+
+EspResult<void> NvsStore::save_blob_checked(Key ns, Key key, const void* data, size_t len) {
+  auto store = NvsStore::open(ns, NVS_READWRITE);
+  if (!store) {
+    store.strip().log_error(static_cast<const char*>(ns), static_cast<const char*>(key));
+    return store.error();
+  }
+  if (EspError err = save_blob_checked(*store, ns, key, data, len)) return err;
+  EspResult<void> commit_res = store->commit();
+  if (!commit_res) {
+    commit_res.log_error(static_cast<const char*>(ns), static_cast<const char*>(key));
+  }
+  return commit_res;
 }
