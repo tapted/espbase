@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <soc/gpio_num.h>
 
+#include "espbase/pm_mode.hpp"
+
 struct DelayedPmEnableConfig {
   uint32_t boot_window_ms = 3000;
   gpio_num_t pin_boot = GPIO_NUM_0;
@@ -12,6 +14,7 @@ struct DelayedPmEnableConfig {
   bool light_sleep_enable = true;
   int max_freq_mhz = 0;  // 0 = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ
   int min_freq_mhz = 0;  // 0 = CONFIG_XTAL_FREQ
+  void (*on_mode_changed)(PmMode mode) = nullptr;
 };
 
 // Configures ESP-IDF power management (DFS + optional automatic light sleep) after a configurable

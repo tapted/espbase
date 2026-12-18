@@ -1,5 +1,6 @@
 #include "espbase/boot/delayed_pm_enable.hpp"
 
+#include <atomic>
 #include <bit>
 #include <esp_log.h>
 #include <esp_pm.h>
@@ -24,11 +25,27 @@ enum class PmState {
 static DRAM_ATTR volatile PmState s_state = PmState::BOOT_WINDOW_NO_OVERRIDE;
 static esp_timer_handle_t s_timer_handle = nullptr;
 static esp_pm_config_t s_pm_config = {};
+static std::atomic<PmMode> s_pm_mode{PmMode::BootWindow};
+static std::atomic<void (*)(PmMode)> s_mode_cb{nullptr};
+
+PmMode get_pm_mode() { return s_pm_mode.load(std::memory_order_acquire); }
+
+void set_pm_mode_changed_callback(void (*cb)(PmMode)) {
+  s_mode_cb.store(cb, std::memory_order_release);
+}
+
+static void notify_pm_mode(PmMode mode) {
+  s_pm_mode.store(mode, std::memory_order_release);
+  if (auto cb = s_mode_cb.load(std::memory_order_acquire)) {
+    cb(mode);
+  }
+}
 
 static void apply_pm_override(void* /*arg1*/, uint32_t /*arg2*/) {
   esp_pm_lock_handle_t s_override_lock = nullptr;  // Handle "leaked". We never need it again.
   esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "pm_override", &s_override_lock);
   esp_pm_lock_acquire(s_override_lock);
+  notify_pm_mode(PmMode::HighPerfOverride);
   // When using native USB, it's likely this log line will never actually be seen. If power
   // management was active then the USB logging connection would have been severed already.
   ESP_LOGW(TAG, "Boot button pressed. Tickless Idle disabled until next reboot.");
@@ -54,6 +71,7 @@ static void apply_pm_config() {
   ESP_ERROR_CHECK(esp_pm_configure(&s_pm_config));
   s_state = s_state == PmState::BOOT_WINDOW_NO_OVERRIDE ? PmState::PM_ACTIVE_NO_OVERRIDE
                                                         : PmState::PM_ACTIVE_ALLOW_OVERRIDE;
+  notify_pm_mode(s_pm_config.light_sleep_enable ? PmMode::DfsLightSleep : PmMode::DfsOnly);
   if (s_pm_config.light_sleep_enable) {
     ESP_LOGI(TAG,
              "Power management enabled (DFS %d-%d MHz, light sleep ON). "
@@ -70,6 +88,7 @@ static void delayed_pm_callback(void* /*arg*/) {
       s_state == PmState::BOOT_WINDOW_ALLOW_OVERRIDE) {
     apply_pm_config();
   } else {
+    notify_pm_mode(PmMode::HighPerfOverride);
     ESP_LOGW(TAG, "Boot button was pressed. Aborting Tickless Idle config.");
   }
   // Delete the timer to free memory after we return. The handle has to be static though.
@@ -87,6 +106,10 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
     return;
   }
 #endif
+  if (config.on_mode_changed) {
+    s_mode_cb.store(config.on_mode_changed, std::memory_order_release);
+  }
+
   s_pm_config = {
       .max_freq_mhz =
           config.max_freq_mhz > 0 ? config.max_freq_mhz : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
