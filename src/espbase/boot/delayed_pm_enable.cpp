@@ -23,6 +23,7 @@ enum class PmState {
 
 static DRAM_ATTR volatile PmState s_state = PmState::BOOT_WINDOW_NO_OVERRIDE;
 static esp_timer_handle_t s_timer_handle = nullptr;
+static esp_pm_config_t s_pm_config = {};
 
 static void apply_pm_override(void* /*arg1*/, uint32_t /*arg2*/) {
   esp_pm_lock_handle_t s_override_lock = nullptr;  // Handle "leaked". We never need it again.
@@ -49,18 +50,25 @@ static void delete_timer_deferred(void* arg1, uint32_t /*arg2*/) {
   esp_timer_delete(static_cast<esp_timer_handle_t>(arg1));
 }
 
+static void apply_pm_config() {
+  ESP_ERROR_CHECK(esp_pm_configure(&s_pm_config));
+  s_state = s_state == PmState::BOOT_WINDOW_NO_OVERRIDE ? PmState::PM_ACTIVE_NO_OVERRIDE
+                                                        : PmState::PM_ACTIVE_ALLOW_OVERRIDE;
+  if (s_pm_config.light_sleep_enable) {
+    ESP_LOGI(TAG,
+             "Power management enabled (DFS %d-%d MHz, light sleep ON). "
+             "You might see no more logs.",
+             s_pm_config.min_freq_mhz, s_pm_config.max_freq_mhz);
+  } else {
+    ESP_LOGI(TAG, "Power management enabled (DFS %d-%d MHz, light sleep OFF).",
+             s_pm_config.min_freq_mhz, s_pm_config.max_freq_mhz);
+  }
+}
+
 static void delayed_pm_callback(void* /*arg*/) {
   if (s_state == PmState::BOOT_WINDOW_NO_OVERRIDE ||
       s_state == PmState::BOOT_WINDOW_ALLOW_OVERRIDE) {
-    esp_pm_config_t pm_config = {
-        .max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
-        .min_freq_mhz = CONFIG_XTAL_FREQ,
-        .light_sleep_enable = true,
-    };
-    ESP_ERROR_CHECK(esp_pm_configure(&pm_config));
-    s_state = s_state == PmState::BOOT_WINDOW_NO_OVERRIDE ? PmState::PM_ACTIVE_NO_OVERRIDE
-                                                          : PmState::PM_ACTIVE_ALLOW_OVERRIDE;
-    ESP_LOGI(TAG, "Boot window closed. Tickless Idle enabled. You might see no more logs.");
+    apply_pm_config();
   } else {
     ESP_LOGW(TAG, "Boot button was pressed. Aborting Tickless Idle config.");
   }
@@ -74,9 +82,18 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
   return;
 #endif
 #ifndef CONFIG_FREERTOS_USE_TICKLESS_IDLE
-  ESP_LOGE(TAG, "Tickless idle is not enabled. Aborting delayed PM setup.");
-  return;
+  if (config.light_sleep_enable) {
+    ESP_LOGE(TAG, "Tickless idle is not enabled. Aborting delayed PM setup.");
+    return;
+  }
 #endif
+  s_pm_config = {
+      .max_freq_mhz =
+          config.max_freq_mhz > 0 ? config.max_freq_mhz : CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+      .min_freq_mhz = config.min_freq_mhz > 0 ? config.min_freq_mhz : CONFIG_XTAL_FREQ,
+      .light_sleep_enable = config.light_sleep_enable,
+  };
+
   // If logging over Native USB, sleep will break the monitor connection! Provide an escape hatch
   // that keeps USB alive while still powering down the CPU to test sleep states. This should only
   // be used when debugging. But doesn't seem to achieve anything.
@@ -90,14 +107,21 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
 #endif
   }
 
-  if (config.disable_sleep_on_gpio0_press) {
-    if (config.allow_override_after_boot_window) {
-      s_state = PmState::BOOT_WINDOW_ALLOW_OVERRIDE;
-    }
+  const bool use_boot_override = config.disable_sleep_on_gpio0_press && config.light_sleep_enable;
+  s_state = (use_boot_override && config.allow_override_after_boot_window)
+                ? PmState::BOOT_WINDOW_ALLOW_OVERRIDE
+                : PmState::BOOT_WINDOW_NO_OVERRIDE;
+
+  if (use_boot_override) {
     GpioPin boot_pin{config.pin_boot};
     GpioIsr::attach_detached(boot_pin, {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY},
                              &boot_button_isr, std::bit_cast<void*>(boot_pin))
         .log_error(TAG, "Failed to attach boot button ISR");
+  }
+
+  if (config.boot_window_ms == 0) {
+    apply_pm_config();
+    return;
   }
 
   esp_timer_create_args_t timer_args = {

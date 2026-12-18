@@ -9,9 +9,12 @@ struct DelayedPmEnableConfig {
   bool keep_usb_alive = false;
   bool disable_sleep_on_gpio0_press = true;
   bool allow_override_after_boot_window = false;
+  bool light_sleep_enable = true;
+  int max_freq_mhz = 0;  // 0 = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ
+  int min_freq_mhz = 0;  // 0 = CONFIG_XTAL_FREQ
 };
 
-// Enables ESP32 PM light sleep after a 3 second delay. Primarily this is to give a window at boot
-// time to enable flashing without having to enter download mode. Uses esp_timer to schedule the PM
-// configuration after the delay.
+// Configures ESP-IDF power management (DFS + optional automatic light sleep) after a configurable
+// boot delay (default 3 seconds). The boot delay provides a window to flash over native USB before
+// light sleep cuts the connection; set boot_window_ms = 0 to apply immediately.
 void delayed_pm_enable(const DelayedPmEnableConfig& config = {});
