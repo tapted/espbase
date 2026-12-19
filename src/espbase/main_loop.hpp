@@ -26,6 +26,8 @@ struct MainLoopDelayedTask {
   MainLoopBase* loop = nullptr;
   StaticTimer_t timer_state{};
   TimerHandle_t timer_handle = nullptr;
+  TickType_t fire_tick = 0;
+  uint32_t generation = 0;
   bool in_use = false;
 };
 
@@ -48,6 +50,14 @@ class MainLoopBase {
   MainLoopBase(QueueHandle_t queue, std::span<DelayedTask> delayed_tasks);
 
  public:
+  // Opaque handle returned by post_delayed*(). Evaluates to true on success, false on failure.
+  // Can be passed to cancel_delayed() to stop a pending delayed task and free its pool slot.
+  struct DelayedHandle {
+    uint32_t value = 0;
+    explicit constexpr operator bool() const noexcept { return value != 0; }
+    constexpr bool operator==(const DelayedHandle&) const noexcept = default;
+  };
+
   template <auto MemFn, typename T>
     requires detail::MemberCallbackFor<decltype(MemFn), T>
   [[gnu::always_inline]] bool push(T* instance) {
@@ -63,22 +73,20 @@ class MainLoopBase {
   bool push_func(void (*execute)(void*), void* arg = nullptr);
   bool push_func_from_isr(void (*execute)(void*), void* arg = nullptr);
 
+  // Task-context only (kept out of IRAM; from an ISR, use push_from_isr() and call post_delayed()
+  // on the main loop instead).
   template <auto MemFn, typename T>
     requires detail::MemberCallbackFor<decltype(MemFn), T>
-  [[gnu::always_inline]] bool post_delayed(uint32_t delay_ms, T* instance) {
+  [[gnu::always_inline]] DelayedHandle post_delayed(uint32_t delay_ms, T* instance) {
     return post_delayed_func(delay_ms, trampoline<MemFn>(),
                              detail::erase_member_ptr<MemFn>(instance));
   }
 
-  template <auto MemFn, typename T>
-    requires detail::MemberCallbackFor<decltype(MemFn), T>
-  [[gnu::always_inline]] bool post_delayed_from_isr(uint32_t delay_ms, T* instance) {
-    return post_delayed_func_from_isr(delay_ms, trampoline<MemFn>(),
-                                      detail::erase_member_ptr<MemFn>(instance));
-  }
+  DelayedHandle post_delayed_func(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr);
 
-  bool post_delayed_func(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr);
-  bool post_delayed_func_from_isr(uint32_t delay_ms, void (*execute)(void*), void* arg = nullptr);
+  // Cancels a pending delayed task and immediately returns its slot to the pool (task-context only).
+  // Returns true if the task was still pending and cancelled, false if it already fired or was invalid.
+  bool cancel_delayed(DelayedHandle handle);
 
   void run_forever();
   bool is_executing_this_task() const { return is_in_main_loop_; }
@@ -86,10 +94,11 @@ class MainLoopBase {
  private:
   static void timer_callback(TimerHandle_t xTimer);
 
-  DelayedTask* claim_slot_unlocked();
+  static constexpr uint32_t kImmediateHandle = 0xFFu;
+  static constexpr uint32_t kGenMask = 0xFFFFFFu;
+
+  DelayedTask* claim_slot_unlocked(size_t* out_index);
   [[gnu::noinline]] bool push_func_from_task(void (*execute)(void*), void* arg);
-  [[gnu::noinline]] bool post_delayed_func_from_task(uint32_t delay_ms, void (*execute)(void*),
-                                                     void* arg);
 
   const QueueHandle_t queue_;
   const std::span<DelayedTask> delayed_tasks_;
@@ -98,7 +107,7 @@ class MainLoopBase {
   inline static thread_local bool is_in_main_loop_;
 };
 
-template <size_t QueueSize = 32, size_t MaxDelayedTasks = 2>
+template <size_t QueueSize = 32, size_t MaxDelayedTasks = 4>
 class MainLoop : private detail::MainLoopStorage<QueueSize, MaxDelayedTasks>, public MainLoopBase {
   using Storage = detail::MainLoopStorage<QueueSize, MaxDelayedTasks>;
 
