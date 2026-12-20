@@ -7,7 +7,6 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
-#include <freertos/timers.h>
 #include <span>
 
 #include "espbase/trampoline.hpp"
@@ -17,18 +16,13 @@ struct AppCommand {
   void (*execute)(void*);
 };
 
-class MainLoopBase;
-
 namespace detail {
 
+// Active iff cmd.execute != nullptr.
 struct MainLoopDelayedTask {
   AppCommand cmd{};
-  MainLoopBase* loop = nullptr;
-  StaticTimer_t timer_state{};
-  TimerHandle_t timer_handle = nullptr;
   TickType_t fire_tick = 0;
   uint32_t generation = 0;
-  bool in_use = false;
 };
 
 template <size_t QueueSize, size_t MaxDelayedTasks>
@@ -89,26 +83,31 @@ class MainLoopBase {
   bool cancel_delayed(DelayedHandle handle);
 
   void run_forever();
-  bool is_executing_this_task() const { return is_in_main_loop_; }
+  bool is_executing_this_task() const { return current_loop_ == this; }
 
  private:
-  static void timer_callback(TimerHandle_t xTimer);
-
   static constexpr uint32_t kImmediateHandle = 0xFFu;
   static constexpr uint32_t kGenMask = 0xFFFFFFu;
 
+  enum class WakeState : uint8_t { Idle = 0, Pending = 1, Retry = 2 };
+
   DelayedTask* claim_slot_unlocked(size_t* out_index);
+  void execute_command(const AppCommand& cmd);
+  void send_wake_sentinel();
   [[gnu::noinline]] bool push_func_from_task(void (*execute)(void*), void* arg);
 
   const QueueHandle_t queue_;
   const std::span<DelayedTask> delayed_tasks_;
   portMUX_TYPE delay_mux_ = portMUX_INITIALIZER_UNLOCKED;
+  WakeState wake_state_ = WakeState::Idle;
 
-  inline static thread_local bool is_in_main_loop_;
+  inline static thread_local const MainLoopBase* current_loop_ = nullptr;
 };
 
 template <size_t QueueSize = 32, size_t MaxDelayedTasks = 4>
 class MainLoop : private detail::MainLoopStorage<QueueSize, MaxDelayedTasks>, public MainLoopBase {
+  static_assert(QueueSize > 0, "MainLoop QueueSize must be > 0");
+  static_assert(MaxDelayedTasks <= 254, "MainLoop MaxDelayedTasks must be <= 254");
   using Storage = detail::MainLoopStorage<QueueSize, MaxDelayedTasks>;
 
  public:
