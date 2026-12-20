@@ -19,6 +19,7 @@ class CircularHistoryBuffer {
 
   void register_listener(TaskHandle_t task);
   void remove_listener(TaskHandle_t task);
+  void set_write_callback(void (*cb)(void*), void* ctx = nullptr);
   void write(const char* data, size_t len);
 
   // Returns bytes read. Cursor tracks the absolute byte offset.
@@ -30,4 +31,6 @@ class CircularHistoryBuffer {
   uint64_t total_written_ = 0;
   portMUX_TYPE lock_ = portMUX_INITIALIZER_UNLOCKED;
   TaskHandle_t listeners_[4]{nullptr};  // Supports 4 concurrent browser tabs
+  void (*write_cb_)(void*) = nullptr;
+  void* write_cb_ctx_ = nullptr;
 };
