@@ -1,13 +1,14 @@
 #include "espbase/circular_history_buffer.hpp"
 
+#include <freertos/task.h>
+
 #include <algorithm>
 #include <cstring>
-#include <esp_heap_caps.h>
-#include <esp_log.h>
 
 bool CircularHistoryBuffer::init(size_t size, uint32_t caps) {
-  size_ = size;
-  buffer_ = (char*)heap_caps_malloc(size_, caps);
+  if (buffer_) return false;  // Already initialized.
+  buffer_ = static_cast<char*>(heap_caps_malloc(size, caps));
+  size_ = buffer_ ? size : 0;
   return buffer_ != nullptr;
 }
 
@@ -15,105 +16,37 @@ CircularHistoryBuffer::~CircularHistoryBuffer() {
   if (buffer_) heap_caps_free(buffer_);
 }
 
-void CircularHistoryBuffer::register_listener(TaskHandle_t task) {
-  taskENTER_CRITICAL(&lock_);
-  for (auto& listener : listeners_) {
-    if (listener == nullptr) {
-      listener = task;
-      break;
-    }
-  }
-  taskEXIT_CRITICAL(&lock_);
-}
-
-void CircularHistoryBuffer::remove_listener(TaskHandle_t task) {
-  taskENTER_CRITICAL(&lock_);
-  for (auto& listener : listeners_) {
-    if (listener == task) {
-      listener = nullptr;
-    }
-  }
-  taskEXIT_CRITICAL(&lock_);
-}
-
-void CircularHistoryBuffer::set_write_callback(void (*cb)(void*), void* ctx) {
-  taskENTER_CRITICAL(&lock_);
-  write_cb_ = cb;
-  write_cb_ctx_ = ctx;
-  taskEXIT_CRITICAL(&lock_);
-}
-
 void CircularHistoryBuffer::write(const char* data, size_t len) {
-  if (!buffer_ || size_ == 0 || len == 0) return;
-
-  TaskHandle_t to_notify[4] = {nullptr};
-  void (*cb)(void*) = nullptr;
-  void* cb_ctx = nullptr;
-
-  taskENTER_CRITICAL(&lock_);
+  if (size_ == 0 || len == 0) return;
   if (len > size_) {
     data += (len - size_);
     len = size_;
   }
 
+  taskENTER_CRITICAL(&lock_);
   size_t offset = total_written_ % size_;
-  size_t space_until_wrap = size_ - offset;
-
-  // Fast memory wrap around
-  if (len <= space_until_wrap) {
-    std::memcpy(buffer_ + offset, data, len);
-  } else {
-    std::memcpy(buffer_ + offset, data, space_until_wrap);
-    std::memcpy(buffer_, data + space_until_wrap, len - space_until_wrap);
-  }
+  size_t first = std::min(len, size_ - offset);
+  std::memcpy(buffer_ + offset, data, first);
+  std::memcpy(buffer_, data + first, len - first);
   total_written_ += len;
-
-  // Copy listeners to avoid triggering FreeRTOS APIs inside a spinlock
-  for (int i = 0; i < 4; ++i) to_notify[i] = listeners_[i];
-  cb = write_cb_;
-  cb_ctx = write_cb_ctx_;
   taskEXIT_CRITICAL(&lock_);
-
-  // Broadcast instant wakeup to all connected HTTP sockets
-  for (auto task : to_notify) {
-    if (task) xTaskNotifyGive(task);
-  }
-  if (cb) {
-    cb(cb_ctx);
-  }
 }
 
-// Returns bytes read. Cursor tracks the absolute byte offset.
 size_t CircularHistoryBuffer::read_next(uint64_t& cursor, char* out_buf, size_t max_len) {
-  if (!buffer_ || size_ == 0 || max_len == 0) return 0;
+  if (size_ == 0 || max_len == 0) return 0;
+
   taskENTER_CRITICAL(&lock_);
+  // Snap forward to the oldest retained byte for new readers (cursor 0) and lapped readers.
+  const uint64_t oldest = total_written_ > size_ ? total_written_ - size_ : 0;
+  cursor = std::max(cursor, oldest);
 
-  // Initial dump: Start at the oldest available byte
-  if (cursor == 0 && total_written_ > 0) {
-    cursor = (total_written_ > size_) ? (total_written_ - size_) : 0;
-  }
-
-  // Snap forward if the writer lapped this reader
-  if (total_written_ > size_ && cursor < (total_written_ - size_)) {
-    cursor = total_written_ - size_;
-  }
-
-  size_t available = total_written_ - cursor;
-  size_t to_read = std::min<size_t>(available, max_len);
-
-  if (to_read > 0) {
-    size_t offset = cursor % size_;
-    size_t space_until_wrap = size_ - offset;
-
-    if (to_read <= space_until_wrap) {
-      std::memcpy(out_buf, buffer_ + offset, to_read);
-    } else {
-      std::memcpy(out_buf, buffer_ + offset, space_until_wrap);
-      std::memcpy(out_buf + space_until_wrap, buffer_, to_read - space_until_wrap);
-    }
-    cursor += to_read;
-  }
-
+  size_t to_read = std::min<uint64_t>(total_written_ - cursor, max_len);
+  size_t offset = cursor % size_;
+  size_t first = std::min(to_read, size_ - offset);
+  std::memcpy(out_buf, buffer_ + offset, first);
+  std::memcpy(out_buf + first, buffer_, to_read - first);
+  cursor += to_read;
   taskEXIT_CRITICAL(&lock_);
+
   return to_read;
 }

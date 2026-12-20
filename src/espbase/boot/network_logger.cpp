@@ -1,172 +1,167 @@
 #include "espbase/boot/network_logger.hpp"
 
-#include <atomic>
-#include <cstdio>
 #include <esp_http_server.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <freertos/FreeRTOS.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <iterator>
+#include <utility>
 
 #include "espbase/circular_history_buffer.hpp"
+#include "espbase/esp_timer.hpp"
+#include "espbase/heap_buffer.hpp"
 
 extern const uint8_t spa_html_gz_start[] asm("_binary_network_logger_html_gz_start");
 extern const uint8_t spa_html_gz_end[] asm("_binary_network_logger_html_gz_end");
 
 namespace {
 
-constexpr size_t kMaxLogClients = 4;
-constexpr size_t kChunkBytes = 512;
-constexpr size_t kMaxChunksPerPass = 16;  // 8 KiB per httpd work slice so other requests stay crisp
-constexpr uint64_t kHeartbeatIntervalUs = 2'000'000;  // 2 seconds
+constexpr const char* TAG = "NetworkLogger";
+
+constexpr size_t kMaxClients = 4;
+constexpr uint32_t kPollMs = 100;
+constexpr int64_t kHeartbeatUs = 2'000'000;
+// Roughly one lwIP TCP send buffer per viewer per pass, so sends rarely block and other
+// requests on the (single) httpd task stay responsive. Larger backlogs (e.g. the initial
+// history dump) are drained over several immediately re-queued passes.
+constexpr size_t kChunkBytes = 1024;
+constexpr size_t kBytesPerPass = 6 * 1024;
+// Per-socket send timeout for log viewers (httpd's default is 5 s). A stalled viewer is
+// dropped rather than blocking the whole server.
+constexpr suseconds_t kSendTimeoutUs = 500'000;
 
 struct LogClient {
   httpd_req_t* req = nullptr;
   uint64_t cursor = 0;
+  int64_t last_send_us = 0;
 };
 
 vprintf_like_t original_vprintf_ = nullptr;
 constinit CircularHistoryBuffer buffer_;
 
-// All entries in log_clients_ are accessed exclusively on the httpd task.
-LogClient log_clients_[kMaxLogClients]{};
-std::atomic<httpd_handle_t> log_server_{nullptr};
-esp_timer_handle_t heartbeat_timer_ = nullptr;
-std::atomic<int> active_client_count_{0};
-std::atomic<bool> flush_queued_{false};
-std::atomic<bool> heartbeat_queued_{false};
+// Threading: the log hook only touches buffer_ (spinlock-protected). Everything else runs on
+// the httpd task, except queue_pump(), which also runs on the esp_timer task and only touches
+// server_ (written once, before any handler or timer can run) and pump_queued_.
+httpd_handle_t server_ = nullptr;
+constinit EspTimer pump_timer_;
+std::atomic_flag pump_queued_;
+LogClient clients_[kMaxClients];
+size_t client_count_ = 0;
+constinit HeapBuffer<char> chunk_;  // httpd task only; allocated while at least one viewer is open.
 
-void close_log_client(LogClient& client) {
-  if (!client.req) return;
-  httpd_req_t* req = client.req;
-  client.req = nullptr;
-  client.cursor = 0;
-  httpd_req_async_handler_complete(req);
-  if (active_client_count_.fetch_sub(1, std::memory_order_acq_rel) == 1 && heartbeat_timer_) {
-    esp_timer_stop(heartbeat_timer_);
+void pump(void* /*arg*/);
+
+// Called from the esp_timer task (periodic tick) and the httpd task. Never from the log hook:
+// httpd_queue_work() is an lwIP sendto(), which would deadlock if the logging task were the
+// tcpip thread.
+void queue_pump() {
+  if (pump_queued_.test_and_set(std::memory_order_acq_rel)) return;
+  if (httpd_queue_work(server_, &pump, nullptr) != ESP_OK) {
+    pump_queued_.clear(std::memory_order_release);  // The next tick retries.
   }
 }
 
-void flush_log_clients_work(void* /*arg*/);
-
-void schedule_flush() {
-  if (active_client_count_.load(std::memory_order_acquire) == 0) return;
-  httpd_handle_t server = log_server_.load(std::memory_order_acquire);
-  if (!server || xPortInIsrContext()) return;
-  if (!flush_queued_.exchange(true, std::memory_order_acq_rel)) {
-    if (httpd_queue_work(server, &flush_log_clients_work, nullptr) != ESP_OK) {
-      flush_queued_.store(false, std::memory_order_release);
-    }
+// Sends one chunk, or drops the client on failure (a partially written chunk corrupts the
+// chunked stream, so there is no recovering). Returns whether the client is still connected.
+bool send(LogClient& client, const char* data, size_t len) {
+  if (httpd_resp_send_chunk(client.req, data, len) == ESP_OK) {
+    client.last_send_us = esp_timer_get_time();
+    return true;
   }
+  httpd_req_async_handler_complete(std::exchange(client.req, nullptr));
+  if (--client_count_ == 0) {
+    pump_timer_.stop();
+    chunk_.reset();
+  }
+  return false;
 }
 
-void flush_log_clients_work(void* /*arg*/) {
-  flush_queued_.store(false, std::memory_order_release);
+void pump(void* /*arg*/) {
+  // Clear first, so a tick that lands while this pass runs queues another one.
+  pump_queued_.clear(std::memory_order_release);
 
-  char chunk[kChunkBytes];
-  bool more_pending = false;
-
-  for (auto& client : log_clients_) {
+  const int64_t now = esp_timer_get_time();
+  bool more = false;
+  for (auto& client : clients_) {
     if (!client.req) continue;
-    for (size_t pass = 0; pass < kMaxChunksPerPass; ++pass) {
-      size_t bytes = buffer_.read_next(client.cursor, chunk, sizeof(chunk));
-      if (bytes == 0) break;
-      if (httpd_resp_send_chunk(client.req, chunk, bytes) != ESP_OK) {
-        close_log_client(client);
-        break;
-      }
-      if (pass + 1 == kMaxChunksPerPass && bytes == sizeof(chunk)) {
-        more_pending = true;
-      }
+
+    size_t sent = 0;
+    while (sent < kBytesPerPass) {
+      size_t n = buffer_.read_next(client.cursor, chunk_.data(), chunk_.size());
+      if (n == 0 || !send(client, chunk_.data(), n)) break;
+      sent += n;
     }
-  }
-
-  if (more_pending) {
-    schedule_flush();
-  }
-}
-
-void heartbeat_work(void* /*arg*/) {
-  heartbeat_queued_.store(false, std::memory_order_release);
-  for (auto& client : log_clients_) {
     if (!client.req) continue;
-    if (httpd_resp_send_chunk(client.req, "\n", 1) != ESP_OK) {
-      close_log_client(client);
+
+    if (sent >= kBytesPerPass) {
+      more = true;
+    } else if (sent == 0 && now - client.last_send_us >= kHeartbeatUs) {
+      // Async sockets are excluded from httpd's select(), so a send is the only way to notice
+      // a disconnected viewer. Also keeps proxies/routers from idling the connection out.
+      send(client, "\n", 1);
     }
   }
-}
-
-void heartbeat_timer_cb(void* /*arg*/) {
-  if (active_client_count_.load(std::memory_order_acquire) == 0) return;
-  httpd_handle_t server = log_server_.load(std::memory_order_acquire);
-  if (!server) return;
-  if (!heartbeat_queued_.exchange(true, std::memory_order_acq_rel)) {
-    if (httpd_queue_work(server, &heartbeat_work, nullptr) != ESP_OK) {
-      heartbeat_queued_.store(false, std::memory_order_release);
-    }
-  }
-}
-
-void on_buffer_write(void* /*ctx*/) {
-  schedule_flush();
+  if (more) queue_pump();
 }
 
 int log_hook(const char* fmt, va_list args) {
   char buf[256];
-  int len = vsnprintf(buf, sizeof(buf), fmt, args);
+  va_list copy;
+  va_copy(copy, args);
+  int len = vsnprintf(buf, sizeof(buf), fmt, copy);
+  va_end(copy);
 
   if (len > 0) {
-    size_t written = static_cast<size_t>(len);
-    if (written >= sizeof(buf)) written = sizeof(buf) - 1;
-    buffer_.write(buf, written);
+    size_t n = static_cast<size_t>(len);
+    if (n >= sizeof(buf)) {
+      n = sizeof(buf) - 1;
+      buf[n - 1] = '\n';  // Keep line framing for the viewer when truncating.
+    }
+    buffer_.write(buf, n);
   }
-  return original_vprintf_(fmt, args);  // Still output to USB/UART
+  return original_vprintf_(fmt, args);  // Still output to USB/UART.
 }
 
 esp_err_t stream_log_handler(httpd_req_t* req) {
-  LogClient* slot = nullptr;
-  for (auto& client : log_clients_) {
-    if (!client.req) {
-      slot = &client;
-      break;
-    }
-  }
-  if (!slot) {
+  auto* slot = std::ranges::find_if(clients_, [](const LogClient& c) { return !c.req; });
+  if (slot == std::end(clients_)) {
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_set_type(req, "text/plain");
     return httpd_resp_sendstr(req, "Too many concurrent log viewers");
   }
 
+  if (!chunk_ &&
+      !chunk_.allocate(kChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT)) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_sendstr(req, "Out of memory for log viewer");
+  }
+
   httpd_req_t* async_req = nullptr;
   if (httpd_req_async_handler_begin(req, &async_req) != ESP_OK) {
+    if (client_count_ == 0) chunk_.reset();
     return ESP_FAIL;
   }
+
+  timeval tv{.tv_sec = 0, .tv_usec = kSendTimeoutUs};
+  setsockopt(httpd_req_to_sockfd(async_req), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
   httpd_resp_set_type(async_req, "text/plain");
   httpd_resp_set_hdr(async_req, "Cache-Control", "no-cache");
   httpd_resp_set_hdr(async_req, "X-Accel-Buffering", "no");
 
-  // Flush response headers immediately so fetch('/stream') resolves even if the log buffer is empty.
-  if (httpd_resp_send_chunk(async_req, "\n", 1) != ESP_OK) {
-    httpd_req_async_handler_complete(async_req);
-    return ESP_OK;
-  }
+  *slot = {.req = async_req};
+  ++client_count_;
+  // Flush response headers immediately so fetch('/stream') resolves even if the log is quiet.
+  if (!send(*slot, "\n", 1)) return ESP_OK;
 
-  slot->req = async_req;
-  slot->cursor = 0;
-
-  if (active_client_count_.fetch_add(1, std::memory_order_acq_rel) == 0) {
-    if (!heartbeat_timer_) {
-      esp_timer_create_args_t timer_args{};
-      timer_args.callback = &heartbeat_timer_cb;
-      timer_args.name = "netlog_hb";
-      esp_timer_create(&timer_args, &heartbeat_timer_);
-    }
-    if (heartbeat_timer_) {
-      esp_timer_start_periodic(heartbeat_timer_, kHeartbeatIntervalUs);
-    }
-  }
-
-  schedule_flush();
+  if (client_count_ == 1) pump_timer_.start_periodic(kPollMs);
+  queue_pump();
   return ESP_OK;
 }
 
@@ -182,51 +177,59 @@ esp_err_t index_handler(httpd_req_t* req) {
 
 void initialize_network_logger(size_t size_bytes, bool use_psram) {
   if (!buffer_.init(size_bytes, use_psram ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL)) {
-    ESP_LOGE("NetworkLogger", "Failed to allocate circular buffer for network logger");
+    ESP_LOGE(TAG, "Failed to allocate circular buffer for network logger");
     return;
   }
-  buffer_.set_write_callback(&on_buffer_write);
   original_vprintf_ = esp_log_set_vprintf(log_hook);
 }
 
 EspResult<httpd_handle_t> install_network_logger_routes(httpd_handle_t server) {
-  if (!server) {
-    // No server - start one.
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    // Allow concurrent dashboard SSE + /logs/ stream + REST requests ("3 are reserved internally")
-    config.max_open_sockets = 4 + 3;
+  if (server_) return EspError(ESP_ERR_INVALID_STATE).log(TAG, "Routes already installed");
 
-    // Automatically kill old dead connections if a new client tries to connect
+  const bool owns_server = !server;
+  if (owns_server) {
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    // Client sessions (httpd uses 3 more sockets internally, on top of this): up to
+    // kMaxClients log viewers + the dashboard SSE stream + a couple of REST/page requests.
+    config.max_open_sockets = 7;
+    // Automatically kill old dead connections if a new client tries to connect. Async
+    // sessions (log viewers) are never LRU-purged.
     config.lru_purge_enable = true;
 
     if (EspError err = httpd_start(&server, &config)) {
-      return err.log("NetworkLogger", "Failed to start HTTP server");
+      return err.log(TAG, "Failed to start HTTP server");
     }
-    ESP_LOGI("HTTP", "Server started on port %d", config.server_port);
+    ESP_LOGI(TAG, "HTTP server started on port %d", config.server_port);
   }
 
-  log_server_.store(server, std::memory_order_release);
+  // Publish before registering handlers: they (and the timer they start) read server_. A handler
+  // only runs after a connection arrives via lwIP queues/semaphores, which orders this write first.
+  server_ = server;
+  auto fail = [&](EspError err, const char* what) -> EspResult<httpd_handle_t> {
+    server_ = nullptr;
+    if (owns_server) httpd_stop(server);
+    return err.log(TAG, what);
+  };
+
+  if (EspError err = pump_timer_.create<&queue_pump>("netlog")) {
+    return fail(err, "Failed to create pump timer");
+  }
 
   httpd_uri_t index_uri{};
   index_uri.uri = "/logs/";
   index_uri.method = HTTP_GET;
   index_uri.handler = index_handler;
-  index_uri.user_ctx = nullptr;
   if (EspError err = httpd_register_uri_handler(server, &index_uri)) {
-    httpd_stop(server);
-    log_server_.store(nullptr, std::memory_order_release);
-    return err.log("HTTP", "Failed to register index handler");
+    return fail(err, "Failed to register index handler");
   }
 
   httpd_uri_t stream_uri{};
   stream_uri.uri = "/stream";
   stream_uri.method = HTTP_GET;
   stream_uri.handler = stream_log_handler;
-  stream_uri.user_ctx = nullptr;
   if (EspError err = httpd_register_uri_handler(server, &stream_uri)) {
-    httpd_stop(server);
-    log_server_.store(nullptr, std::memory_order_release);
-    return err.log("HTTP", "Failed to register stream handler");
+    httpd_unregister_uri_handler(server, index_uri.uri, index_uri.method);
+    return fail(err, "Failed to register stream handler");
   }
   return server;
 }

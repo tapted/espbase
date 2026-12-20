@@ -54,6 +54,13 @@ class EspTimer {
     }
   }
 
+  void start_periodic(uint32_t period_ms) {
+    if (handle_) {
+      esp_timer_stop(handle_);
+      esp_timer_start_periodic(handle_, period_ms * 1000ULL);
+    }
+  }
+
   void stop() {
     if (handle_) esp_timer_stop(handle_);
   }
