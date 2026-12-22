@@ -6,7 +6,7 @@
 #include <esp_system.h>
 #include <esp_timer.h>
 
-static const char* TAG = "OTA_WDG";
+static constexpr char TAG[] = "OTA_WDG";
 static esp_timer_handle_t s_watchdog_timer = nullptr;
 static std::atomic<int> startup_checks = 0;
 
