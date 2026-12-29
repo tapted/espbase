@@ -8,6 +8,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/timers.h>
+#include <optional>
 
 #include "espbase/gpio.hpp"
 #include "sdkconfig.h"
@@ -25,8 +26,16 @@ enum class PmState {
 static DRAM_ATTR volatile PmState s_state = PmState::BOOT_WINDOW_NO_OVERRIDE;
 static esp_timer_handle_t s_timer_handle = nullptr;
 static esp_pm_config_t s_pm_config = {};
+static std::optional<GpioIsr> s_boot_isr;
 static std::atomic<PmMode> s_pm_mode{PmMode::BootWindow};
 static std::atomic<void (*)(PmMode)> s_mode_cb{nullptr};
+
+static void detach_boot_isr() {
+  if (s_boot_isr) {
+    s_boot_isr->set_intr_type(GPIO_INTR_DISABLE);
+    s_boot_isr.reset();
+  }
+}
 
 PmMode get_pm_mode() { return s_pm_mode.load(std::memory_order_acquire); }
 
@@ -42,6 +51,7 @@ static void notify_pm_mode(PmMode mode) {
 }
 
 static void apply_pm_override(void* /*arg1*/, uint32_t /*arg2*/) {
+  detach_boot_isr();
   esp_pm_lock_handle_t s_override_lock = nullptr;  // Handle "leaked". We never need it again.
   esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "pm_override", &s_override_lock);
   esp_pm_lock_acquire(s_override_lock);
@@ -84,12 +94,19 @@ static void apply_pm_config() {
 }
 
 static void delayed_pm_callback(void* /*arg*/) {
-  if (s_state == PmState::BOOT_WINDOW_NO_OVERRIDE ||
-      s_state == PmState::BOOT_WINDOW_ALLOW_OVERRIDE) {
+  if (s_state == PmState::BOOT_WINDOW_ALLOW_OVERRIDE) {
     apply_pm_config();
   } else {
-    notify_pm_mode(PmMode::HighPerfOverride);
-    ESP_LOGW(TAG, "Boot button was pressed. Aborting Tickless Idle config.");
+    // Either the boot window expired without post-window override, or the button was already
+    // pressed. Detach the ISR before notifying so on_mode_changed callbacks can safely attach
+    // their own handler to the boot pin.
+    detach_boot_isr();
+    if (s_state == PmState::BOOT_WINDOW_NO_OVERRIDE) {
+      apply_pm_config();
+    } else {
+      notify_pm_mode(PmMode::HighPerfOverride);
+      ESP_LOGW(TAG, "Boot button was pressed. Aborting Tickless Idle config.");
+    }
   }
   // Delete the timer to free memory after we return. The handle has to be static though.
   xTimerPendFunctionCall(delete_timer_deferred, s_timer_handle, 0, portMAX_DELAY);
@@ -130,16 +147,22 @@ void delayed_pm_enable(const DelayedPmEnableConfig& config) {
 #endif
   }
 
-  const bool use_boot_override = config.disable_sleep_on_gpio0_press && config.light_sleep_enable;
+  const bool use_boot_override =
+      config.disable_sleep_on_gpio0_press && config.light_sleep_enable &&
+      (config.boot_window_ms > 0 || config.allow_override_after_boot_window);
   s_state = (use_boot_override && config.allow_override_after_boot_window)
                 ? PmState::BOOT_WINDOW_ALLOW_OVERRIDE
                 : PmState::BOOT_WINDOW_NO_OVERRIDE;
 
   if (use_boot_override) {
     GpioPin boot_pin{config.pin_boot};
-    GpioIsr::attach_detached(boot_pin, {.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY},
-                             &boot_button_isr, std::bit_cast<void*>(boot_pin))
-        .log_error(TAG, "Failed to attach boot button ISR");
+    s_boot_isr.emplace(boot_pin);
+    if (!s_boot_isr
+             ->attach({.intr = GPIO_INTR_NEGEDGE, .pull = GPIO_PULLUP_ONLY}, &boot_button_isr,
+                      std::bit_cast<void*>(boot_pin))
+             .log_error(TAG, "Failed to attach boot button ISR")) {
+      s_boot_isr.reset();
+    }
   }
 
   if (config.boot_window_ms == 0) {
