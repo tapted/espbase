@@ -17,6 +17,10 @@ inline void* heap_caps_calloc(size_t n, size_t size, uint32_t /*caps*/) {
   return std::calloc(n, size);
 }
 
+inline void* heap_caps_realloc(void* ptr, size_t size, uint32_t /*caps*/) {
+  return std::realloc(ptr, size);
+}
+
 inline void* heap_caps_aligned_alloc(size_t alignment, size_t size, uint32_t /*caps*/) {
 #if defined(_WIN32)
   // On 64-bit Windows UCRT, std::malloc guarantees 16-byte alignment and pairs cleanly with

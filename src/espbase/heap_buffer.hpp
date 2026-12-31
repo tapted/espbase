@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,52 @@ class HeapBuffer {
 
     data_ = static_cast<T*>(ptr);
     size_ = count;
+    return true;
+  }
+
+  // Grows or shrinks the buffer to `new_count` elements while preserving existing contents up to
+  // min(size(), new_count). If `new_count == 0`, releases the buffer and returns true. On OOM,
+  // leaves the existing buffer intact and returns false.
+  [[nodiscard]] bool reallocate(size_t new_count, uint32_t caps = MALLOC_CAP_DEFAULT,
+                                uint32_t fallback_caps = 0) noexcept {
+    if (new_count == 0) {
+      reset();
+      return true;
+    }
+    if (new_count == size_ && data_) {
+      return true;
+    }
+    if (new_count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+      return false;
+    }
+
+    const size_t new_bytes = new_count * sizeof(T);
+    void* ptr = nullptr;
+    if constexpr (Alignment > 4) {
+      ptr = alloc_raw(new_bytes, caps);
+      if (!ptr && fallback_caps != 0) {
+        ptr = alloc_raw(new_bytes, fallback_caps);
+      }
+      if (!ptr) {
+        return false;
+      }
+      if (data_ && size_ > 0) {
+        const size_t copy_bytes = std::min(size_, new_count) * sizeof(T);
+        std::memcpy(ptr, data_, copy_bytes);
+        heap_caps_free(data_);
+      }
+    } else {
+      ptr = heap_caps_realloc(data_, new_bytes, caps);
+      if (!ptr && fallback_caps != 0) {
+        ptr = heap_caps_realloc(data_, new_bytes, fallback_caps);
+      }
+      if (!ptr) {
+        return false;
+      }
+    }
+
+    data_ = static_cast<T*>(ptr);
+    size_ = new_count;
     return true;
   }
 
